@@ -71,14 +71,11 @@ def save_kit(user: Principal, label: str, workspace: str | None, fields: dict, i
     return {"id": identifier, "name": label, "workspace_id": workspace, **fields}
 
 
-def project_context(project: dict, user: Principal) -> str | None:
-    kit_id = project.get("brand_kit_id")
-    if not kit_id:
-        return None
+def generation_context(kit_id: str, workspace: str | None, user: Principal) -> str:
     with database() as db:
         row = db.execute("SELECT * FROM brand_kits WHERE id = ?", (kit_id,)).fetchone()
-        if not allowed(db, row, user, "read"):
-            return None
+        if not allowed(db, row, user, "read") or row["workspace_id"] != workspace:
+            raise ApiError(404, "BRAND_KIT_NOT_FOUND", "Brand kit not found.")
     kit = serialize(row)
     sections = [
         kit["name"],
@@ -90,3 +87,9 @@ def project_context(project: dict, user: Principal) -> str | None:
         "Avoid " + ", ".join(kit["prohibited_elements"]) if kit["prohibited_elements"] else "",
     ]
     return ". ".join(section for section in sections if section)[:500]
+
+
+def project_context(project: dict, user: Principal) -> str | None:
+    if not (kit_id := project.get("brand_kit_id")):
+        return None
+    return generation_context(kit_id, project.get("workspace_id"), user)

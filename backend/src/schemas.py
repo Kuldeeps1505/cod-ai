@@ -25,15 +25,21 @@ class ChatRequest(BaseModel):
     session_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     message: Prompt
     project_id: AssetId | None = None
+    brand_kit_id: AssetId | None = None
+    aspect_ratio: Literal["1:1", "16:9", "9:16", "4:5", "3:2", "2:3"] | None = None
+    target_platform: DesignField | None = None
 
 
 class ChatResponse(BaseModel):
     session_id: str
+    revision: int | None = None
     reply: str
     is_complete: bool = False
     brief: DesignBrief
     generated_image_url: Optional[str] = None
     generated_image_urls: Optional[List[str]] = None
+    mock: bool = False
+    generation_prompt: str | None = None
 
 
 class ProjectBrief(BaseModel):

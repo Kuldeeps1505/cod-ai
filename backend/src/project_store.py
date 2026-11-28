@@ -148,14 +148,16 @@ def claim_project(project_id: str, token: str, actor: Principal) -> bool:
 def list_projects(user: Principal, after: str, limit: int) -> list[dict[str, Any]]:
     with _database() as connection:
         rows = connection.execute(
-            """SELECT p.* FROM projects p WHERE p.id > ? AND (
+            """SELECT p.*, (SELECT v.id FROM project_versions v
+                WHERE v.project_id = p.id AND v.version_number = p.current_version) AS preview_version_id
+                FROM projects p WHERE p.id > ? AND (
                 (p.workspace_id IS NULL AND p.owner_id = ?) OR
                 EXISTS (SELECT 1 FROM workspace_members m
                         WHERE m.workspace_id = p.workspace_id AND m.user_id = ?)
             ) ORDER BY p.id LIMIT ?""",
             (after, user.id, user.id, limit),
         ).fetchall()
-    return [_project_dict(row) for row in rows]
+    return [{**_project_dict(row), "preview_version_id": row["preview_version_id"]} for row in rows]
 
 
 def get_project(project_id: str, token: Principal | str) -> dict[str, Any] | None:

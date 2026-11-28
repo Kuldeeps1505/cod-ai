@@ -1,29 +1,12 @@
-import axios from 'axios';
+import { API_BASE_URL, api } from './api/client';
+import { postOperation, type Job, type PageResult } from './api/jobs';
 
-const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL || '/api/v1').replace(/\/$/, '');
-
-export const api = axios.create({
-  baseURL: API_BASE_URL,
-  withCredentials: true,
-  headers: { 'X-CoD-Request': '1' },
-});
-
-api.interceptors.response.use(undefined, (error: unknown) => {
-  if (axios.isAxiosError<{ error?: { message?: string } }>(error)) {
-    error.message = error.response?.data?.error?.message || error.message;
-    if (error.response?.status === 401 && !error.config?.url?.startsWith('/auth/') && typeof window !== 'undefined') {
-      window.dispatchEvent(new Event('codai:session-expired'));
-    }
-  }
-  return Promise.reject(error);
-});
+export { api, ApiIssue, errorMessage } from './api/client';
+export * from './api/jobs';
 
 export function assetUrl(id: string, download = false): string {
   return `${API_BASE_URL}/assets/${encodeURIComponent(id)}${download ? '?download=true' : ''}`;
 }
-
-export const errorMessage = (error: unknown, fallback: string): string =>
-  error instanceof Error ? error.message : fallback;
 
 export interface Account {
   id: string;
@@ -31,7 +14,7 @@ export interface Account {
   email: string;
 }
 
-export const getAccount = async () => (await api.get<Account>('/users/me')).data;
+export const getAccount = async (signal?: AbortSignal) => (await api.get<Account>('/users/me', { signal })).data;
 export const signIn = async (email: string, password: string) => {
   await api.post('/auth/login', { email, password });
   return getAccount();
@@ -51,6 +34,8 @@ export interface DesignBrief {
   medium: string;
   mood?: string;
   text_to_include?: string;
+  target_platform?: string;
+  brand_requirements?: string;
 }
 
 export interface ChatRequest {
@@ -60,11 +45,15 @@ export interface ChatRequest {
 
 export interface ChatResponse {
   session_id: string;
+  revision?: number;
   reply: string;
   is_complete: boolean;
   brief: DesignBrief;
   generated_image_url?: string;
   generated_image_urls?: string[];
+  job?: Job;
+  mock?: boolean;
+  generation_prompt?: string;
 }
 
 export interface DesignReview {
@@ -170,14 +159,16 @@ export interface ProjectAccess {
   category?: DesignCategory;
   workspace_id?: string | null;
   updated_at?: string;
+  current_version?: number | null;
+  preview_version_id?: string | null;
 }
 
-export async function listProjects(): Promise<ProjectAccess[]> {
+export async function listProjects(signal?: AbortSignal): Promise<ProjectAccess[]> {
   const projects: ProjectAccess[] = [];
   let after = '';
   do {
     const { data } = await api.get<{ items: ProjectAccess[]; next_cursor: string | null }>('/projects', {
-      params: { after, limit: 100 },
+      params: { after, limit: 100 }, signal,
     });
     projects.push(...data.items);
     after = data.next_cursor ?? '';
@@ -191,11 +182,13 @@ export const claimProject = async (id: string, token: string) => {
 
 export const createDesignProject = async (
   title: string,
-  category: DesignCategory
+  category: DesignCategory,
+  workspace_id?: string
 ): Promise<DesignProject> => {
   const response = await api.post<DesignProject>('/projects', {
     title,
     category,
+    workspace_id,
     brief: {
       intended_use: '',
       audience: '',
@@ -209,8 +202,8 @@ export const createDesignProject = async (
   return response.data;
 };
 
-export const getDesignProject = async (id: string): Promise<DesignProject> => {
-  const response = await api.get<DesignProject>(`/projects/${id}`);
+export const getDesignProject = async (id: string, signal?: AbortSignal): Promise<DesignProject> => {
+  const response = await api.get<DesignProject>(`/projects/${id}`, { signal });
   return response.data;
 };
 
@@ -276,8 +269,8 @@ export const revokeReviewLink = async (
   await api.delete(`/projects/${projectId}/review-links/${linkId}`);
 };
 
-export const getSharedReview = async (token: string): Promise<SharedReview> => {
-  const response = await api.get<SharedReview>(`/reviews/${encodeURIComponent(token)}`);
+export const getSharedReview = async (token: string, signal?: AbortSignal): Promise<SharedReview> => {
+  const response = await api.get<SharedReview>(`/reviews/${encodeURIComponent(token)}`, { signal });
   return response.data;
 };
 
@@ -304,6 +297,9 @@ export const syncRevisionItems = async (
   );
   return response.data.items;
 };
+
+export const listRevisionItems = async (projectId: string, signal?: AbortSignal): Promise<RevisionItem[]> =>
+  (await api.get<{ items: RevisionItem[] }>(`/projects/${projectId}/revision-items`, { signal })).data.items;
 
 export const decideRevisionItem = async (
   projectId: string,
@@ -431,89 +427,33 @@ export interface BatchResult {
   results: { subject: string; filename: string | null; error?: string }[];
 }
 
-export type JobState = 'PENDING' | 'QUEUED' | 'PROCESSING' | 'RETRYING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
-export interface Job {
-  id: string;
-  kind: string;
-  state: JobState;
-  attempt: number;
-  created_at: string;
-  progress?: { completed: number; total: number; best_score?: number };
-  error?: { code: string; message: string; retryable: boolean };
-}
-
-const terminalStates = ['COMPLETED', 'FAILED', 'CANCELLED'];
-export const listJobs = async (): Promise<Job[]> => (await api.get<{ items: Job[] }>('/jobs')).data.items;
-export const getJob = async (id: string): Promise<Job> => (await api.get<Job>(`/jobs/${id}`)).data;
-export const jobResult = async <Result>(id: string): Promise<Result> => (await api.get<Result>(`/jobs/${id}/result`)).data;
-export const cancelJob = async (id: string) => { await api.post(`/jobs/${id}/cancel`); };
-export const retryJob = async (id: string) => { await api.post(`/jobs/${id}/retry`); };
-
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function waitForJob<Result>(initial: Job): Promise<Result> {
-  let job = initial;
-  window.dispatchEvent(new Event('codai:job-change'));
-  if (typeof EventSource !== 'undefined' && !terminalStates.includes(job.state)) {
-    job = await new Promise<Job>((resolve) => {
-      const source = new EventSource(`${API_BASE_URL}/jobs/${job.id}/events`, { withCredentials: true });
-      let latest = job;
-      const close = () => {
-        clearTimeout(timeout);
-        source.close();
-        resolve(latest);
-      };
-      const timeout = setTimeout(close, 45000);
-      source.addEventListener('job', (event: MessageEvent<string>) => {
-        try {
-          latest = JSON.parse(event.data) as Job;
-          window.dispatchEvent(new Event('codai:job-change'));
-          if (terminalStates.includes(latest.state)) close();
-        } catch {
-          close();
-        }
-      });
-      source.onerror = close;
-    });
-  }
-  const deadline = Date.now() + 12 * 60 * 1000;
-  while (!terminalStates.includes(job.state) && Date.now() < deadline) {
-    await wait(2500);
-    job = await getJob(job.id);
-  }
-  window.dispatchEvent(new Event('codai:job-change'));
-  if (job.state === 'COMPLETED') return jobResult<Result>(job.id);
-  if (job.state === 'CANCELLED') throw new Error('The job was cancelled.');
-  if (job.state === 'FAILED') throw new Error(job.error?.message || 'The job failed.');
-  throw new Error('Your job is still running. You can find it in Job history.');
-}
-
-async function postOperation<Result>(url: string, body: object): Promise<Result> {
-  const response = await api.post<Result & { job?: Job }>(url, body, {
-    headers: { 'Idempotency-Key': crypto.randomUUID() },
-  });
-  if (response.status === 202 && response.data.job) {
-    const { job, ...metadata } = response.data;
-    return { ...metadata, ...await waitForJob<Result>(job) } as Result;
-  }
-  return response.data;
-}
-
 export interface Conversation {
   brief: DesignBrief;
   revision: number;
-  messages: { revision: number; user_message: string; reply: string }[];
+  messages: { revision: number; user_message: string; reply: string; job_id?: string | null; output?: { generated_image_urls: string[]; mock?: boolean; generation_prompt?: string } | null }[];
 }
-export const getConversation = async (id: string) =>
-  (await api.get<Conversation>(`/conversations/${encodeURIComponent(id)}`)).data;
+export const getConversation = async (id: string, signal?: AbortSignal) =>
+  (await api.get<Conversation>(`/conversations/${encodeURIComponent(id)}`, { signal })).data;
+export const submitChat = async (body: ChatRequest & { project_id?: string; brand_kit_id?: string; aspect_ratio?: string; target_platform?: string }, key: string, signal?: AbortSignal) =>
+  (await api.post<ChatResponse>('/chat', body, { signal, headers: { 'Idempotency-Key': key } })).data;
 
-export interface GalleryAsset { id: string; mime_type: string; size_bytes: number; created_at: string }
+export interface GalleryAsset { id: string; mime_type: string; size_bytes: number; created_at: string; title: string; width?: number; height?: number; archived_at?: string }
+export const assetPage = async (params: { search?: string; after?: string; kind?: string; sort?: string; archived?: boolean; limit?: number }, signal?: AbortSignal) =>
+  (await api.get<PageResult<GalleryAsset>>('/asset-library', { params: { ...params, after: params.after || undefined }, signal })).data;
+export const archiveAsset = async (id: string, archived: boolean) => { await api.patch(`/asset-library/${id}`, { archived }); };
+export const versionImageUrl = (project: string, id: string) => `${API_BASE_URL}/projects/${encodeURIComponent(project)}/versions/${encodeURIComponent(id)}/image`;
+export interface Workspace { id: string; name: string; role: string }
+export const listWorkspaces = async (signal?: AbortSignal) => (await api.get<Workspace[]>('/workspaces', { signal })).data;
+export const newWorkspace = async (name: string) => (await api.post<Workspace>('/workspaces', { name })).data;
+export const addWorkspaceMember = async (id: string, email: string, role: string) => { await api.put(`/workspaces/${id}/members`, { email, role }); };
+export const updateAccount = async (display_name: string) => (await api.patch<Account>('/users/me', { display_name })).data;
 export interface BrandKit {
   id: string; name: string; workspace_id?: string | null; palette: string[];
   typography: string; guidelines: string; audience: string;
+  preferred_styles?: string[]; prohibited_elements?: string[]; logo_asset_id?: string | null;
 }
 export interface ReviewActivity {
-  id: string; title: string; reviewer_name: string; version_number: number; created_at: string;
+  id: string; title: string; project_id?: string; reviewer_name: string; version_number: number; created_at: string;
 }
 export interface Annotation { id: string; x: number; y: number; comment: string; display_name: string }
 interface VersionCollaboration {
@@ -521,12 +461,15 @@ interface VersionCollaboration {
   approvals: { decision: 'approved' | 'changes_requested'; display_name: string }[];
 }
 export const listAssets = async () => (await api.get<GalleryAsset[]>('/assets')).data;
-export const listBrandKits = async () => (await api.get<BrandKit[]>('/brand-kits')).data;
+export const listBrandKits = async (signal?: AbortSignal) => (await api.get<BrandKit[]>('/brand-kits', { signal })).data;
 export const createBrandKit = async (kit: Omit<BrandKit, 'id'>) => (await api.post<BrandKit>('/brand-kits', kit)).data;
-export const recentReviewActivity = async () => (await api.get<ReviewActivity[]>('/reviews-activity')).data;
+export const updateBrandKit = async (id: string, kit: Omit<BrandKit, 'id'>) => (await api.put<BrandKit>(`/brand-kits/${id}`, kit)).data;
+export const recentReviewActivity = async (signal?: AbortSignal) => (await api.get<ReviewActivity[]>('/reviews-activity', { signal })).data;
 export const saveVariantPreference = async (id: string, preference: 'variant_a' | 'variant_b', comment: string) => {
   await api.put(`/variant-groups/${id}/preference`, { preference, comment });
 };
+export const reviewImageAsset = (asset_id: string) =>
+  postOperation<DesignReviewResponse>('/design/review-asset', { asset_id });
 export const regenerateVersion = (project: string, version: string) =>
   postOperation<{ asset_id: string }>(`/projects/${project}/versions/${version}/regenerate`, {});
 export const saveAssetVersion = async (project: string, asset_id: string, label: string, change_notes: string) =>
@@ -534,8 +477,8 @@ export const saveAssetVersion = async (project: string, asset_id: string, label:
 export const restoreVersion = async (project: string, version: string) => {
   await api.post(`/projects/${project}/versions/${version}/restore`);
 };
-export const getVersionCollaboration = async (project: string, version: string) =>
-  (await api.get<VersionCollaboration>(`/projects/${project}/versions/${version}/collaboration`)).data;
+export const getVersionCollaboration = async (project: string, version: string, signal?: AbortSignal) =>
+  (await api.get<VersionCollaboration>(`/projects/${project}/versions/${version}/collaboration`, { signal })).data;
 export const annotateVersion = async (project: string, version: string, annotation: Pick<Annotation, 'x' | 'y' | 'comment'>) => {
   await api.post(`/projects/${project}/versions/${version}/annotations`, annotation);
 };
@@ -547,10 +490,11 @@ export interface EditorLayer {
   id: string; type: 'image' | 'text' | 'shape'; x: number; y: number; width: number; height: number;
   color: string; text: string; font_size: number; font: 'sans-serif' | 'serif' | 'monospace';
   fit: 'cover' | 'contain'; asset_id: string | null;
+  rotation?: number; opacity?: number; hidden?: boolean; locked?: boolean;
 }
 export interface EditorDocument { width: number; height: number; layers: EditorLayer[] }
-export const loadEditor = async (project: string) =>
-  (await api.get<{ document: EditorDocument; revision: number }>(`/projects/${project}/editor`)).data;
+export const loadEditor = async (project: string, signal?: AbortSignal) =>
+  (await api.get<{ document: EditorDocument; revision: number }>(`/projects/${project}/editor`, { signal })).data;
 export const saveEditor = async (project: string, document: EditorDocument, expected_revision: number) =>
   (await api.put<{ revision: number }>(`/projects/${project}/editor`, { document, expected_revision })).data;
 export const uploadAsset = async (file: File): Promise<string> => {
@@ -558,3 +502,8 @@ export const uploadAsset = async (file: File): Promise<string> => {
   form.append('file', file);
   return (await api.post<{ asset_id: string }>('/assets', form)).data.asset_id;
 };
+
+export interface ConversationSummary { id: string; project_id: string | null; title: string | null; updated_at: string }
+export const listConversations = async (signal?: AbortSignal) => (await api.get<ConversationSummary[]>('/conversations', { signal })).data;
+
+export const reviewImageUrl = (token: string) => `${API_BASE_URL}/reviews/${encodeURIComponent(token)}/image`;

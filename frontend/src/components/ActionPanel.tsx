@@ -1,5 +1,6 @@
 'use client';
 import { useState, useEffect } from 'react';
+import { Callout, Preview } from '@/components/ui';
 import { Download, Type, LayoutGrid, Loader2, CheckCircle, CloudUpload, ExternalLink, Sparkles, Scissors } from 'lucide-react';
 import { assetUrl, disconnectDrive, errorMessage, createPlatformPack, addTextOverlay, getDriveStatus, getDriveAuthUrl, uploadToDrive, generateCampaignPack, removeBackground } from '@/lib/api';
 
@@ -18,6 +19,7 @@ const PRESET_OPTIONS = [
 export default function ActionPanel({ imagePath }: ActionPanelProps) {
   const [activeTab, setActiveTab] = useState<'campaign' | 'pack' | 'text' | 'drive'>('campaign');
   const [isLoading, setIsLoading] = useState(false);
+  const [issue, setIssue] = useState('');
   const [bgRemovedUrl, setBgRemovedUrl] = useState<string | null>(null);
 
   // Platform Pack state
@@ -47,6 +49,7 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
 
   const handleCampaignGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
+    setIssue('');
     setIsLoading(true);
     setResultZip(null);
     try {
@@ -55,13 +58,14 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
         setResultZip(assetUrl(res.campaign_zip_url, true));
       }
     } catch (err) {
-      alert(errorMessage(err, 'Failed to run Campaign Agent.'));
+      setIssue(errorMessage(err, 'Failed to run campaign.'));
     } finally {
       setIsLoading(false);
     }
   };
 
   const handleRemoveBackground = async () => {
+    setIssue('');
     setIsLoading(true);
     try {
       const res = await removeBackground(imagePath);
@@ -69,7 +73,7 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
         setBgRemovedUrl(assetUrl(res.new_image_path));
       }
     } catch (err) {
-      alert(errorMessage(err, 'Failed to remove background.'));
+      setIssue(errorMessage(err, 'Failed to remove background.'));
     } finally {
       setIsLoading(false);
     }
@@ -80,7 +84,7 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
       const { auth_url } = await getDriveAuthUrl();
       window.location.assign(auth_url);
     } catch (err) {
-      alert(errorMessage(err, 'Could not connect Google Drive.'));
+      setIssue(errorMessage(err, 'Could not connect Google Drive.'));
     }
   };
 
@@ -90,18 +94,19 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
       setDriveResult(null);
       setDriveAuthorized(false);
     } catch (err) {
-      alert(errorMessage(err, 'Could not disconnect Google Drive.'));
+      setIssue(errorMessage(err, 'Could not disconnect Google Drive.'));
     }
   };
 
   const handleDriveUpload = async () => {
+    setIssue('');
     setDriveLoading(true);
     setDriveResult(null);
     try {
       const res = await uploadToDrive(imagePath);
       if (res.success) setDriveResult(res);
     } catch (err) {
-      alert(errorMessage(err, 'Upload failed.'));
+      setIssue(errorMessage(err, 'Upload failed.'));
     } finally {
       setDriveLoading(false);
     }
@@ -114,14 +119,15 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
   };
 
   const handleCreatePack = async () => {
-    if (!selectedPresets.length) return alert('Select at least one platform.');
+    if (!selectedPresets.length) return setIssue('Select at least one platform.');
+    setIssue('');
     setIsLoading(true);
     setResultZip(null);
     try {
       const res = await createPlatformPack(imagePath, selectedPresets);
       if (res.success) setResultZip(assetUrl(res.zip_path, true));
     } catch (err) {
-      alert(errorMessage(err, 'Failed to create pack. Check if the backend is running.'));
+      setIssue(errorMessage(err, 'Failed to create pack. Try again.'));
     } finally {
       setIsLoading(false);
     }
@@ -129,13 +135,14 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
 
   const handleAddText = async (e: React.FormEvent) => {
     e.preventDefault();
+    setIssue('');
     setIsLoading(true);
     setResultImage(null);
     try {
       const res = await addTextOverlay(imagePath, heading, subheading || undefined, position, fontSize, textColor, addBackplate);
       if (res.success) setResultImage(assetUrl(res.new_image_path));
     } catch (err) {
-      alert(errorMessage(err, 'Failed to add text. Check if the backend is running.'));
+      setIssue(errorMessage(err, 'Failed to add text. Try again.'));
     } finally {
       setIsLoading(false);
     }
@@ -143,13 +150,13 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
 
   return (
     <div className="mt-5 border-t border-gray-200 pt-5">
-      <p className="text-xs font-bold text-gray-400 uppercase tracking-widest mb-3">Post-Generation Tools</p>
+      {issue && <Callout tone="error">{issue}</Callout>}
 
       {/* Global Quick Actions */}
       <div className="flex gap-2 mb-4">
         {bgRemovedUrl ? (
           <a href={bgRemovedUrl} download className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-green-50 text-green-700 text-sm font-semibold border border-green-200 shadow-sm hover:bg-green-100 transition-colors">
-            <Download className="w-4 h-4" /> Download No-BG Image
+            <Download className="w-4 h-4" /> Download transparent image
           </a>
         ) : (
           <button
@@ -164,18 +171,18 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
       </div>
 
       {/* Tabs */}
-      <div className="flex gap-1 mb-4 bg-gray-100 p-1 rounded-xl w-fit">
+      <div className="flex flex-wrap gap-1 mb-4 bg-gray-100 p-1 rounded-xl w-fit">
         <button
           onClick={() => setActiveTab('campaign')}
           className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-all ${activeTab === 'campaign' ? 'bg-gradient-to-r from-purple-500 to-indigo-600 text-white shadow-md' : 'text-gray-500 hover:text-gray-700'}`}
         >
-          <Sparkles className="w-3.5 h-3.5" /> Auto Campaign
+          <Sparkles className="w-3.5 h-3.5" /> Create campaign
         </button>
         <button
           onClick={() => setActiveTab('pack')}
           className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-all ${activeTab === 'pack' ? 'bg-white text-indigo-700 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
         >
-          <LayoutGrid className="w-3.5 h-3.5" /> Pack
+          <LayoutGrid className="w-3.5 h-3.5" /> Resize for platforms
         </button>
         <button
           onClick={() => setActiveTab('text')}
@@ -200,7 +207,7 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
           <div>
             <label className="block text-xs font-semibold text-gray-600 mb-1">Campaign Main Heading</label>
             <input
-              type="text" value={heading} onChange={e => setHeading(e.target.value)}
+              type="text" aria-label="Heading" value={heading} onChange={e => setHeading(e.target.value)}
               className="w-full border border-gray-200 bg-white rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-indigo-400 outline-none shadow-sm"
               placeholder="e.g. Summer Sale" required
             />
@@ -208,7 +215,7 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
           <div>
             <label className="block text-xs font-semibold text-gray-600 mb-1">Subheading</label>
             <input
-              type="text" value={subheading} onChange={e => setSubheading(e.target.value)}
+              type="text" aria-label="Subheading" value={subheading} onChange={e => setSubheading(e.target.value)}
               className="w-full border border-gray-200 bg-white rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-indigo-400 outline-none shadow-sm"
               placeholder="e.g. 50% Off Everything" required
             />
@@ -225,7 +232,7 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
               className="flex items-center justify-center gap-2 w-full py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 text-white font-semibold text-sm hover:from-purple-700 hover:to-indigo-700 transition-all shadow-md disabled:opacity-50"
             >
               {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-              {isLoading ? 'Running Agent Pipeline…' : 'Run Campaign Agent'}
+              {isLoading ? 'Running Agent Pipeline…' : 'Run campaign'}
             </button>
           )}
         </form>
@@ -275,7 +282,7 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
           <div>
             <label className="block text-xs font-semibold text-gray-600 mb-1">Heading <span className="text-red-400">*</span></label>
             <input
-              type="text" value={heading} onChange={e => setHeading(e.target.value)}
+              type="text" aria-label="Heading" value={heading} onChange={e => setHeading(e.target.value)}
               className="w-full border border-gray-200 bg-white rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-indigo-400 outline-none shadow-sm"
               placeholder="e.g. AI Hackathon 2026" required
             />
@@ -284,7 +291,7 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
           <div>
             <label className="block text-xs font-semibold text-gray-600 mb-1">Subheading</label>
             <input
-              type="text" value={subheading} onChange={e => setSubheading(e.target.value)}
+              type="text" aria-label="Subheading" value={subheading} onChange={e => setSubheading(e.target.value)}
               className="w-full border border-gray-200 bg-white rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-indigo-400 outline-none shadow-sm"
               placeholder="e.g. Build. Learn. Ship."
             />
@@ -294,7 +301,7 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
             <div>
               <label className="block text-xs font-semibold text-gray-600 mb-1">Position</label>
               <select
-                value={position} onChange={e => setPosition(e.target.value)}
+                aria-label="Position" value={position} onChange={e => setPosition(e.target.value)}
                 className="w-full border border-gray-200 bg-white rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-indigo-400 outline-none shadow-sm"
               >
                 <option value="top">Top</option>
@@ -306,7 +313,7 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
             <div>
               <label className="block text-xs font-semibold text-gray-600 mb-1">Font Size: {fontSize}px</label>
               <input
-                type="range" min={40} max={180} value={fontSize}
+                type="range" min={40} max={180} aria-label="Font size" value={fontSize}
                 onChange={e => setFontSize(Number(e.target.value))}
                 className="w-full accent-indigo-600 mt-2"
               />
@@ -317,7 +324,7 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
             <div className="flex items-center gap-2">
               <label className="text-xs font-semibold text-gray-600">Text Color</label>
               <input
-                type="color" value={textColor} onChange={e => setTextColor(e.target.value)}
+                type="color" aria-label="Text color" value={textColor} onChange={e => setTextColor(e.target.value)}
                 className="w-8 h-8 rounded-lg border border-gray-200 cursor-pointer"
               />
               <span className="text-xs text-gray-400 font-mono">{textColor}</span>
@@ -341,7 +348,7 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
 
           {resultImage && (
             <div className="rounded-xl overflow-hidden border border-gray-200 shadow-sm mt-2">
-              <img src={resultImage} alt="With text overlay" className="w-full h-auto" />
+              <Preview src={resultImage} alt="With text overlay" fit="contain" />
               <div className="px-3 py-2 bg-gray-50 flex justify-between items-center">
                 <span className="text-xs text-gray-500">Text overlay applied ✓</span>
                 <a href={resultImage} download target="_blank" rel="noreferrer"

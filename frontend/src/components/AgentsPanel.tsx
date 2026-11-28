@@ -1,5 +1,6 @@
 'use client';
 import { useState, useRef } from 'react';
+import { Button, Callout, Preview } from '@/components/ui';
 import {
   RefreshCw, GitCompare, TrendingUp, Upload,
   Loader2, Download, Sparkles, CheckCircle, AlertCircle
@@ -15,10 +16,11 @@ type Tab = 'refine' | 'ab' | 'trend' | 'batch';
 // ── Shared helpers ─────────────────────────────────────────────────────────
 
 function PromptInput({
-  value, onChange, placeholder, disabled,
-}: { value: string; onChange: (v: string) => void; placeholder: string; disabled?: boolean }) {
+  value, onChange, placeholder, disabled, label,
+}: { value: string; onChange: (v: string) => void; placeholder: string; disabled?: boolean; label: string }) {
   return (
     <textarea
+      aria-label={label}
       value={value}
       onChange={e => onChange(e.target.value)}
       placeholder={placeholder}
@@ -37,7 +39,7 @@ function ImageCard({ src, label, badge }: { src: string; label?: string; badge?:
           {badge}
         </div>
       )}
-      <img src={src} alt={label ?? 'Generated design'} className="w-full h-auto object-cover" />
+      <Preview src={src} alt={label ?? 'Generated design'} fit="contain" />
       {label && <p className="text-xs text-center text-gray-500 py-2 font-medium">{label}</p>}
     </div>
   );
@@ -53,15 +55,15 @@ function AgentButton({
       className="w-full flex items-center justify-center gap-2 py-3 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 text-white font-semibold text-sm shadow-md hover:from-indigo-700 hover:to-purple-700 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
     >
       {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-      {loading ? 'Agent is running…' : children}
+      {loading ? 'Generating…' : children}
     </button>
   );
 }
 
 // ── Tab: Iterative Refinement ──────────────────────────────────────────────
 
-function RefinementTab() {
-  const [prompt, setPrompt] = useState('');
+function RefinementTab({ initialPrompt }: { initialPrompt: string }) {
+  const [prompt, setPrompt] = useState(initialPrompt);
   const [iterations, setIterations] = useState(3);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<RefinementResult | null>(null);
@@ -74,21 +76,17 @@ function RefinementTab() {
       const data = await runRefinementLoop(prompt, iterations);
       setResult(data);
     } catch (e) {
-      setError(errorMessage(e, 'Agent failed. Check the backend console.'));
+      setError(errorMessage(e, 'Generation failed. Try again.'));
     } finally { setLoading(false); }
   };
 
   return (
     <div className="space-y-5">
-      <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 text-sm text-indigo-800 leading-relaxed">
-        <strong>How it works:</strong> The agent generates an image, then asks the LLM
-        to self-critique and improve the prompt, then generates again — up to <em>N</em> times.
-        You get every iteration so you can see the progression.
-      </div>
+
 
       <div>
         <label className="block text-xs font-semibold text-gray-600 mb-1.5">Base Prompt</label>
-        <PromptInput value={prompt} onChange={setPrompt}
+        <PromptInput label="Design brief" value={prompt} onChange={setPrompt}
           placeholder="e.g. a futuristic coffee shop logo, digital art" disabled={loading} />
       </div>
 
@@ -96,7 +94,7 @@ function RefinementTab() {
         <label className="block text-xs font-semibold text-gray-600 mb-1.5">
           Iterations: <span className="text-indigo-600 font-bold">{iterations}</span>
         </label>
-        <input type="range" min={1} max={4} value={iterations}
+        <input aria-label="Refinement rounds" type="range" min={1} max={4} value={iterations}
           onChange={e => setIterations(Number(e.target.value))}
           className="w-full accent-indigo-600" disabled={loading} />
         <div className="flex justify-between text-xs text-gray-400 mt-1">
@@ -105,13 +103,11 @@ function RefinementTab() {
       </div>
 
       <AgentButton onClick={run} loading={loading} disabled={!prompt.trim()}>
-        Run Refinement Loop ({iterations}x)
+        Improve design
       </AgentButton>
 
       {error && (
-        <div className="flex items-center gap-2 text-red-600 text-sm bg-red-50 border border-red-200 rounded-xl p-3">
-          <AlertCircle className="w-4 h-4 shrink-0" /> {error}
-        </div>
+        <Callout tone="error">{error}</Callout>
       )}
 
       {result && (
@@ -124,13 +120,13 @@ function RefinementTab() {
               <div key={it.round} className="rounded-xl border border-gray-100 overflow-hidden bg-white shadow-sm">
                 <div className="flex items-center gap-2 px-4 py-2 bg-gray-50 border-b border-gray-100">
                   <span className="text-xs font-bold text-indigo-600 uppercase">Round {it.round}</span>
-                  {it.round === result.iterations.length && (
+                  {it.image === result.best_image && (
                     <span className="ml-auto flex items-center gap-1 text-xs text-green-700 font-semibold bg-green-50 px-2 py-0.5 rounded-full">
                       <CheckCircle className="w-3 h-3" /> Best
                     </span>
                   )}
                 </div>
-                <img src={IMG(it.image)} alt={`Round ${it.round}`} className="w-full h-auto" />
+                <Preview src={IMG(it.image)} alt={`Round ${it.round}`} fit="contain" />
                 <p className="text-xs text-gray-500 px-4 py-3 italic leading-relaxed border-t border-gray-100">
                   &ldquo;{it.prompt.slice(0, 160)}…&rdquo;
                 </p>
@@ -166,37 +162,31 @@ function ABTestTab() {
       const data = await runABTest(prompt);
       setResult(data);
     } catch (e) {
-      setError(errorMessage(e, 'Agent failed. Check the backend console.'));
+      setError(errorMessage(e, 'Generation failed. Try again.'));
     } finally { setLoading(false); }
   };
 
   return (
     <div className="space-y-5">
-      <div className="bg-purple-50 border border-purple-100 rounded-xl p-4 text-sm text-purple-800 leading-relaxed">
-        <strong>How it works:</strong> The LLM creates two <em>conceptually different</em> interpretations
-        of your brief (e.g. Minimalist vs Bold), then calls FLUX on both simultaneously.
-        Compare side-by-side to pick the winner.
-      </div>
+
 
       <div>
         <label className="block text-xs font-semibold text-gray-600 mb-1.5">Design Brief / Prompt</label>
-        <PromptInput value={prompt} onChange={setPrompt}
+        <PromptInput label="Design brief" value={prompt} onChange={setPrompt}
           placeholder="e.g. logo for a wellness yoga brand" disabled={loading} />
       </div>
 
       <AgentButton onClick={run} loading={loading} disabled={!prompt.trim()}>
-        Run A/B Test (generates 2 concepts)
+        Generate two concepts
       </AgentButton>
 
       {error && (
-        <div className="flex items-center gap-2 text-red-600 text-sm bg-red-50 border border-red-200 rounded-xl p-3">
-          <AlertCircle className="w-4 h-4 shrink-0" /> {error}
-        </div>
+        <Callout tone="error">{error}</Callout>
       )}
 
       {result && (
         <div className="space-y-4">
-          <p className="text-xs font-bold text-gray-500 uppercase tracking-widest">A/B Comparison</p>
+          <p className="text-xs font-bold text-gray-500 uppercase tracking-widest">Concept comparison</p>
           <label className="block text-xs">Comment on your preference<input maxLength={1000} value={comment}
             onChange={(event) => setComment(event.target.value)} className="mt-1 w-full rounded border p-2" /></label>
           {preference && <p role="status" className="text-xs text-indigo-700">Preference saved for {preference}.</p>}
@@ -208,7 +198,7 @@ function ABTestTab() {
                   <div className={`px-3 py-2 text-white text-xs font-bold uppercase tracking-wider ${i === 0 ? 'bg-indigo-600' : 'bg-purple-600'}`}>
                     {i === 0 ? 'A' : 'B'} — {v.concept}
                   </div>
-                  <img src={IMG(v.image)} alt={v.concept} className="w-full h-auto" />
+                  <Preview src={IMG(v.image)} alt={v.concept} fit="contain" />
                   <p className="text-xs text-gray-400 italic px-3 py-2 leading-relaxed border-t border-gray-100">
                     {v.prompt.slice(0, 100)}…
                   </p>
@@ -250,32 +240,26 @@ function TrendTab() {
       const data = await runTrendGenerate(prompt);
       setResult(data);
     } catch (e) {
-      setError(errorMessage(e, 'Agent failed. Check the backend console.'));
+      setError(errorMessage(e, 'Generation failed. Try again.'));
     } finally { setLoading(false); }
   };
 
   return (
     <div className="space-y-5">
-      <div className="bg-rose-50 border border-rose-100 rounded-xl p-4 text-sm text-rose-800 leading-relaxed">
-        <strong>How it works:</strong> The agent fetches live trending design keywords from
-        Google Trends and injects them into your prompt before generating — so your output
-        feels fresh and contemporary.
-      </div>
+
 
       <div>
         <label className="block text-xs font-semibold text-gray-600 mb-1.5">Base Prompt</label>
-        <PromptInput value={prompt} onChange={setPrompt}
+        <PromptInput label="Design brief" value={prompt} onChange={setPrompt}
           placeholder="e.g. a poster for a music festival" disabled={loading} />
       </div>
 
       <AgentButton onClick={run} loading={loading} disabled={!prompt.trim()}>
-        Generate with Live Trends
+        Explore styles
       </AgentButton>
 
       {error && (
-        <div className="flex items-center gap-2 text-red-600 text-sm bg-red-50 border border-red-200 rounded-xl p-3">
-          <AlertCircle className="w-4 h-4 shrink-0" /> {error}
-        </div>
+        <Callout tone="error">{error}</Callout>
       )}
 
       {result && (
@@ -326,7 +310,7 @@ function BatchTab() {
       const data = await runBatchAgent(file);
       setResult(data);
     } catch (e) {
-      setError(errorMessage(e, 'Agent failed. Check the backend console.'));
+      setError(errorMessage(e, 'Generation failed. Try again.'));
     } finally { setLoading(false); }
   };
 
@@ -339,10 +323,7 @@ function BatchTab() {
 
   return (
     <div className="space-y-5">
-      <div className="bg-teal-50 border border-teal-100 rounded-xl p-4 text-sm text-teal-800 leading-relaxed">
-        <strong>How it works:</strong> Upload a CSV where each row is a design brief.
-        The agent generates one FLUX image per row and bundles them all into a ZIP for download.
-      </div>
+
 
       <div>
         <div className="flex items-center justify-between mb-2">
@@ -352,9 +333,9 @@ function BatchTab() {
           </button>
         </div>
 
-        <div
+        <button type="button" aria-label="Choose CSV file"
           onClick={() => fileRef.current?.click()}
-          className={`border-2 border-dashed rounded-xl p-6 text-center cursor-pointer transition-all ${file ? 'border-indigo-400 bg-indigo-50' : 'border-gray-300 bg-gray-50 hover:border-indigo-300 hover:bg-gray-100'
+          className={`w-full border-2 border-dashed rounded-xl p-6 text-center cursor-pointer transition-all ${file ? 'border-indigo-400 bg-indigo-50' : 'border-gray-300 bg-gray-50 hover:border-indigo-300 hover:bg-gray-100'
             }`}
         >
           <Upload className={`w-8 h-8 mx-auto mb-2 ${file ? 'text-indigo-500' : 'text-gray-400'}`} />
@@ -366,9 +347,9 @@ function BatchTab() {
               <p className="text-xs text-gray-400 mt-1">Columns: subject, use_case, style, palette, aspect_ratio, mood</p>
             </>
           )}
-          <input ref={fileRef} type="file" accept=".csv" className="hidden"
-            onChange={e => { if (e.target.files?.[0]) setFile(e.target.files[0]); }} />
-        </div>
+        </button>
+        <input ref={fileRef} type="file" accept=".csv" className="hidden" aria-label="CSV file"
+          onChange={e => { if (e.target.files?.[0]) setFile(e.target.files[0]); }} />
       </div>
 
       <AgentButton onClick={run} loading={loading} disabled={!file}>
@@ -376,9 +357,7 @@ function BatchTab() {
       </AgentButton>
 
       {error && (
-        <div className="flex items-center gap-2 text-red-600 text-sm bg-red-50 border border-red-200 rounded-xl p-3">
-          <AlertCircle className="w-4 h-4 shrink-0" /> {error}
-        </div>
+        <Callout tone="error">{error}</Callout>
       )}
 
       {result && (
@@ -419,52 +398,25 @@ function BatchTab() {
 
 // ── Main AgentsPanel ───────────────────────────────────────────────────────
 
-const TABS: { id: Tab; label: string; icon: React.ReactNode; color: string }[] = [
-  { id: 'refine', label: 'Refine', icon: <RefreshCw className="w-3.5 h-3.5" />, color: 'from-indigo-500 to-blue-600' },
-  { id: 'ab', label: 'A/B Test', icon: <GitCompare className="w-3.5 h-3.5" />, color: 'from-purple-500 to-violet-600' },
-  { id: 'trend', label: 'Trends', icon: <TrendingUp className="w-3.5 h-3.5" />, color: 'from-rose-500 to-pink-600' },
-  { id: 'batch', label: 'Batch', icon: <Upload className="w-3.5 h-3.5" />, color: 'from-teal-500 to-emerald-600' },
-];
+const tools = [
+  { id: 'refine', label: 'Improve design', Icon: RefreshCw },
+  { id: 'ab', label: 'Compare concepts', Icon: GitCompare },
+  { id: 'trend', label: 'Explore styles', Icon: TrendingUp },
+  { id: 'batch', label: 'Bulk generation', Icon: Upload },
+] as const;
 
-export default function AgentsPanel() {
-  const [activeTab, setActiveTab] = useState<Tab>('refine');
-  const active = TABS.find(t => t.id === activeTab)!;
+export default function AgentsPanel({ initialPrompt = '' }: { initialPrompt?: string }) {
+  const [active, setActive] = useState<Tab>('refine');
 
-  return (
-    <div className="fixed right-0 top-0 h-screen w-[640px] bg-white border-l border-gray-200 shadow-2xl flex flex-col z-10">
-      {/* Header */}
-      <div className={`bg-gradient-to-r ${active.color} p-5 text-white shrink-0`}>
-        <div className="flex items-center gap-2 mb-1">
-          <Sparkles className="w-5 h-5" />
-          <h2 className="font-bold text-lg">Agent Studio</h2>
-        </div>
-        <p className="text-xs text-white/70">Autonomous design pipelines powered by FLUX + LLM</p>
-      </div>
-
-      {/* Tabs */}
-      <div className="flex border-b border-gray-200 bg-gray-50 shrink-0">
-        {TABS.map(tab => (
-          <button
-            key={tab.id}
-            onClick={() => setActiveTab(tab.id)}
-            className={`flex-1 flex flex-col items-center gap-1 py-3 px-2 text-xs font-semibold transition-all border-b-2 ${activeTab === tab.id
-                ? 'border-indigo-600 text-indigo-700 bg-white'
-                : 'border-transparent text-gray-500 hover:text-gray-700 hover:bg-gray-100'
-              }`}
-          >
-            {tab.icon}
-            {tab.label}
-          </button>
-        ))}
-      </div>
-
-      {/* Panel Content */}
-      <div className="flex-1 overflow-y-auto p-5">
-        {activeTab === 'refine' && <RefinementTab />}
-        {activeTab === 'ab' && <ABTestTab />}
-        {activeTab === 'trend' && <TrendTab />}
-        {activeTab === 'batch' && <BatchTab />}
-      </div>
+  return <div className="stacked">
+    <div className="inline-actions">
+      {tools.map(({ id, label, Icon }) => <Button key={id} aria-pressed={active === id} onClick={() => setActive(id)}>
+        <Icon /> {label}
+      </Button>)}
     </div>
-  );
+    {active === 'refine' && <RefinementTab initialPrompt={initialPrompt} />}
+    {active === 'ab' && <ABTestTab />}
+    {active === 'trend' && <TrendTab />}
+    {active === 'batch' && <BatchTab />}
+  </div>;
 }

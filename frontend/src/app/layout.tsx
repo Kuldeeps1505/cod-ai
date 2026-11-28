@@ -1,18 +1,18 @@
 import type { Metadata } from 'next';
-import { connection } from 'next/server';
+import { cookies } from 'next/headers';
 import type { ReactNode } from 'react';
+import '@fontsource-variable/inter';
+import { ThemeProvider } from '@/components/layout/Theme';
 import './globals.css';
+import './workspace.css';
 
 export const metadata: Metadata = {
-  title: 'CoD AI',
-  description: 'Generate, review and refine visual designs.',
+  title: { default: 'CoD AI', template: '%s · CoD AI' },
+  description: 'A studio for visual concepts, design reviews, and brand collaboration.',
 };
 
 export default async function RootLayout({ children }: { children: ReactNode }) {
-  await connection();
-  return (
-    <html lang="en" className="h-full antialiased">
-      <body className="min-h-full flex flex-col">{children}</body>
-    </html>
-  );
+  const preference = (await cookies()).get('codai_theme')?.value;
+  const theme = preference === 'light' || preference === 'dark' ? preference : 'system';
+  return <html lang="en" data-theme={theme}><body><ThemeProvider initial={theme}>{children}</ThemeProvider></body></html>;
 }

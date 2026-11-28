@@ -2,6 +2,7 @@ import json
 import os
 import random
 import uuid
+from contextlib import nullcontext
 
 from .database import Connection, database
 from .errors import ApiError
@@ -49,6 +50,8 @@ def represent(row) -> dict:
         key: row[key]
         for key in ("id", "kind", "state", "attempt", "max_attempts", "created_at", "updated_at")
     }
+    if project_id := json.loads(row["payload_json"]).get("project_id"):
+        result["project_id"] = project_id
     progress = row["progress_json"]
     if progress:
         result["progress"] = json.loads(progress)
@@ -86,12 +89,20 @@ def _capacity(db: Connection, owner_id: str) -> None:
         )
 
 
-def submit(owner: str, kind: str, payload: dict, key: str | None, request_id: str | None) -> dict:
+def submit(
+    owner: str,
+    kind: str,
+    payload: dict,
+    key: str | None,
+    request_id: str | None,
+    *,
+    transaction: Connection | None = None,
+) -> dict:
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     signature = digest(kind + ":" + encoded)
     identifier = uuid.uuid4().hex
     timestamp = now()
-    with database(write=True) as db:
+    with nullcontext(transaction) if transaction is not None else database(write=True) as db:
         _guard(db)
         if key:
             prior = db.execute(
@@ -129,15 +140,15 @@ def read(owner: str, identifier: str) -> dict:
         return represent(_owned(db, owner, identifier))
 
 
-def list_jobs(owner: str, after: str, limit: int) -> tuple[list[dict], str | None]:
+def list_jobs(owner: str, after: str, limit: int, state: str = "") -> tuple[list[dict], str | None]:
     with database() as db:
         cursor = _owned(db, owner, after) if after else None
         timestamp = cursor["created_at"] if cursor else None
         rows = db.execute(
-            """SELECT * FROM generation_jobs WHERE owner_id = ? AND (
+            """SELECT * FROM generation_jobs WHERE owner_id = ? AND (? = '' OR state = ?) AND (
                  CAST(? AS TEXT) IS NULL OR created_at < ? OR (created_at = ? AND id < ?)
                ) ORDER BY created_at DESC, id DESC LIMIT ?""",
-            (owner, timestamp, timestamp, timestamp, after, limit + 1),
+            (owner, state, state, timestamp, timestamp, timestamp, after, limit + 1),
         ).fetchall()
     return [represent(row) for row in rows[:limit]], rows[limit - 1]["id"] if len(rows) > limit else None
 
@@ -281,10 +292,22 @@ def _failure(db: Connection, row: dict, code: str, message: str, retryable: bool
     )
 
 
-def fail(job: dict, code: str, message: str, retryable: bool, delay: float = 0) -> None:
+def fail(
+    job: dict,
+    code: str,
+    message: str,
+    retryable: bool,
+    delay: float = 0,
+    *,
+    usage_records: list[tuple] | None = None,
+) -> None:
     with database(write=True) as db:
         if _active(db, job):
             _failure(db, job, code, message, retryable, delay)
+            if usage_records:
+                from .usage import save
+
+                save(db, job["id"], usage_records)
 
 
 def recover() -> None:

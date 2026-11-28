@@ -16,7 +16,7 @@ from .batch_agent import run_batch_agent
 from .database import database
 from .design_review import review_design_image, vision_error
 from .errors import ApiError
-from .flux_client import generate_image_flux, generate_image_variations_async
+from .flux_client import generate_image_flux, generate_image_variations_async, uses_mock_images
 from .identity import Principal, now
 from .image_tools import PLATFORM_PRESETS, add_text_overlay, create_platform_pack, remove_image_background
 from .prompt_enricher import apply_exact_text, enrich_prompt, image_dimensions
@@ -134,7 +134,12 @@ def generate_design(brief: DesignBrief, user_id: str) -> dict:
     with operation_directory():
         paths = asyncio.run(generate_image_variations_async(prompt, count=2, width=width, height=height))
         result = publish(user_id, [apply_exact_text(path, brief) for path in paths])
-    return {"generated_image_url": result[0], "generated_image_urls": result}
+    return {
+        "generated_image_url": result[0],
+        "generated_image_urls": result,
+        "mock": uses_mock_images(),
+        "generation_prompt": prompt,
+    }
 
 
 def review_asset(user_id: str, asset_id: str, category: str, brief: str) -> dict:
@@ -143,11 +148,14 @@ def review_asset(user_id: str, asset_id: str, category: str, brief: str) -> dict
         image = body.read(project_store.MAX_UPLOAD_BYTES + 1)
     if not asset.mime_type.startswith("image/") or len(image) > project_store.MAX_UPLOAD_BYTES:
         raise ApiError(422, "INVALID_IMAGE", "Choose a supported image up to 10 MB.")
+    return {"design_id": asset_id, "review": review_image(image, asset.mime_type, category, brief)}
+
+
+def review_image(image: bytes, mime_type: str, category: str, brief: str) -> dict:
     try:
-        review = review_design_image(image, asset.mime_type, category, brief)
+        return review_design_image(image, mime_type, category, brief).model_dump()
     except Exception as exc:
         raise vision_error(exc) from exc
-    return {"design_id": asset_id, "review": review.model_dump()}
 
 
 def drive_upload(user_id: str, asset_id: str) -> dict:

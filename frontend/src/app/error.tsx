@@ -1,8 +1,11 @@
 'use client';
 
+import { ActionLink, Button, Callout, Heading } from '@/components/ui';
+
 export default function ErrorPage({ reset }: { error: Error & { digest?: string }; reset: () => void }) {
-  return <main className="mx-auto max-w-md p-8 text-gray-900">
-    <h1 className="text-xl font-semibold">This page could not be displayed.</h1>
-    <button className="mt-5 rounded-md bg-indigo-700 px-4 py-2 text-white" onClick={reset}>Try again</button>
+  return <main className="sheet">
+    <Heading title="This page could not be displayed." />
+    <Callout tone="error">Try opening the page again. If it still fails, return to your workspace overview.</Callout>
+    <div className="inline-actions mt-4"><Button variant="primary" onClick={reset}>Try again</Button><ActionLink href="/dashboard">Workspace overview</ActionLink></div>
   </main>;
 }

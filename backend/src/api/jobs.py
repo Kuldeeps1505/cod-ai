@@ -7,6 +7,7 @@ from typing import Literal
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from .. import job_store, project_store
@@ -92,19 +93,30 @@ def submit_operation(kind: str, payload: dict, user: User, request: Request, *, 
         return execute_operation({"kind": kind, "owner_id": user.id}, normalized)
     if redis_client() is None and not inline_mode():
         raise ApiError(503, "JOB_QUEUE_UNAVAILABLE", "The job queue is unavailable.", retryable=True)
+    key = request_key(request)
+    job = job_store.submit(user.id, kind, normalized, key, request.state.request_id)
+    return accepted(job)
+
+
+def request_key(request: Request) -> str | None:
     key = request.headers.get("Idempotency-Key")
     if key and (not key.isascii() or not key.isprintable() or len(key) > 128):
         raise ApiError(
             422, "INVALID_IDEMPOTENCY_KEY", "The idempotency key must be up to 128 ASCII characters."
         )
-    job = job_store.submit(user.id, kind, normalized, key, request.state.request_id)
-    return accepted(job)
+    return key or None
 
 
 def accepted(job: dict, **metadata):
+    dispatch_task = None
+    if job["state"] == "PENDING" and not inline_mode() and redis_client() is not None:
+        from ..worker import dispatch
+
+        dispatch_task = BackgroundTask(dispatch, job["id"])
     return JSONResponse(
         {"job": job, **metadata},
         status_code=202,
+        background=dispatch_task,
         headers={"Location": f"/api/v1/jobs/{job['id']}", "Retry-After": "2"},
     )
 
@@ -117,8 +129,15 @@ def create_job(payload: JobCreate, user: User, request: Request):
 
 
 @router.get("/jobs")
-def list_jobs(user: User, after: str = Query("", max_length=64), limit: int = Query(50, ge=1, le=100)):
-    items, next_cursor = job_store.list_jobs(user.id, after, limit)
+def list_jobs(
+    user: User,
+    after: str = Query("", max_length=64),
+    limit: int = Query(50, ge=1, le=100),
+    state: Literal[
+        "", "PENDING", "QUEUED", "PROCESSING", "RETRYING", "COMPLETED", "FAILED", "CANCELLED"
+    ] = "",
+):
+    items, next_cursor = job_store.list_jobs(user.id, after, limit, state)
     return {"items": items, "next_cursor": next_cursor}
 
 

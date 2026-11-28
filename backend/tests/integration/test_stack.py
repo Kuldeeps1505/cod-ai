@@ -239,3 +239,33 @@ def test_required_dependency_readiness_failure(stack, monkeypatch):
     assert client.get("/api/v1/projects").json()["error"]["code"] == "RATE_LIMITER_UNAVAILABLE"
     monkeypatch.setenv("DATABASE_URL", "postgresql://codai@127.0.0.1:1/codai")
     assert client.get("/health/ready").json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+
+
+def test_chat_replay_dispatches_on_commit_without_scheduler(stack):
+    application, start_worker = stack
+    start_worker("generation")
+    client = make_client(application, f"chat-{uuid.uuid4().hex[:8]}@example.com")
+    body = {"session_id": "durable", "message": "A minimalist blue LinkedIn banner for the launch."}
+    headers = {"Idempotency-Key": "durable-turn"}
+
+    def submit(_):
+        return client.post("/api/v1/chat", json=body, headers=headers)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        requests = list(pool.map(submit, range(3)))
+    assert all(response.status_code == 202 for response in requests), [response.text for response in requests]
+    job_ids = {response.json()["job"]["id"] for response in requests}
+    assert len(job_ids) == 1
+    (job,) = job_ids
+    history = client.get("/api/v1/conversations/durable").json()
+    assert history["revision"] == 1 and history["messages"][0]["job_id"] == job
+    for _ in range(40):
+        state = client.get(f"/api/v1/jobs/{job}").json()
+        if state.get("state") in {"COMPLETED", "FAILED"}:
+            break
+        time.sleep(0.25)
+    assert state["state"] == "COMPLETED", state
+    assert client.get(f"/api/v1/jobs/{job}/result").json()["mock"] is True
+    assert [item["id"] for item in client.get("/api/v1/jobs?state=COMPLETED").json()["items"]] == [job]
+    with database() as db:
+        assert db.execute("SELECT COUNT(*) AS total FROM job_attempts").fetchone()["total"] == 1

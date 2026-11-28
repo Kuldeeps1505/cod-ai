@@ -21,13 +21,17 @@ _slots = threading.BoundedSemaphore(int(os.getenv("AI_PROVIDER_CONCURRENCY", "4"
 _circuit = Circuit(int(os.getenv("AI_CIRCUIT_THRESHOLD", "5")), float(os.getenv("AI_CIRCUIT_COOLDOWN", "30")))
 
 
+def uses_mock_images() -> bool:
+    return os.getenv("AI_IMAGE_MODE", "provider") == "mock" and os.getenv("CODAI_ENV", "development") in {
+        "development",
+        "test",
+    }
+
+
 def generate_image_flux(
     prompt: str, *, width: int = 1024, height: int = 1024, seed: int | None = None
 ) -> str:
-    if os.getenv("AI_IMAGE_MODE", "provider") == "mock" and os.getenv("CODAI_ENV", "development") in {
-        "development",
-        "test",
-    }:
+    if uses_mock_images():
         started = time.monotonic()
         result = generate_mock_image(prompt, width, height)
         usage.record(

@@ -26,6 +26,10 @@ class Layer(BaseModel):
     font: Literal["sans-serif", "serif", "monospace"] = "sans-serif"
     fit: Literal["cover", "contain"] = "cover"
     asset_id: AssetId | None = None
+    rotation: float = Field(default=0, ge=-360, le=360, allow_inf_nan=False)
+    opacity: float = Field(default=1, ge=0, le=1, allow_inf_nan=False)
+    hidden: bool = False
+    locked: bool = False
 
     @model_validator(mode="after")
     def check_asset(self):

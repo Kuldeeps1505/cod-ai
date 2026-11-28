@@ -1,187 +1,333 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useRef, useState } from 'react';
-import { assetUrl, errorMessage, listBrandKits, loadEditor, saveEditor, uploadAsset, type EditorDocument, type EditorLayer } from '@/lib/api';
+import { useRouter } from 'next/navigation';
+import { ArrowDown, ArrowLeft, ArrowUp, Copy, Download, Eye, EyeOff, ImagePlus, Lock, Maximize, Minus, Plus, Redo2, Square, Trash2, Type, Undo2, Unlock } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { ActionLink, Button, Callout, Dialog, Empty, Field, Heading, IconButton, Loading, Preview } from '@/components/ui';
+import { useResource } from '@/hooks/useResource';
+import { ApiIssue, errorMessage, getDesignProject, listBrandKits, listProjects, loadEditor, saveEditor, uploadAsset, type EditorDocument, type EditorLayer } from '@/lib/api';
+import { clearCanvasCache, makeLayer, paint } from '@/features/editor/canvas';
 
-const sizes = { Square: [1080, 1080], Story: [1080, 1920], Landscape: [1280, 720] };
-const base: EditorDocument = { width: 1080, height: 1080, layers: [] };
-const control = 'rounded-md border border-gray-300 bg-white px-2 py-1 text-sm disabled:opacity-40';
+const sizes: Record<string, [number, number]> = { Square: [1080, 1080], Story: [1080, 1920], Landscape: [1280, 720] };
+type Draft = { design: EditorDocument; past: EditorDocument[]; future: EditorDocument[] };
+type Drag = { id: string; kind: 'move' | 'resize'; x: number; y: number; currentX: number; currentY: number; scale: number };
 
-function loadImage(id: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const image = new Image();
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error('A layer image could not be loaded.'));
-    image.crossOrigin = 'use-credentials';
-    image.src = assetUrl(id);
-  });
+function EditorProjectPicker({ asset }: { asset?: string }) {
+  const router = useRouter();
+  const projects = useResource('editor-projects', listProjects);
+  return <main className="sheet">
+    <Heading title="Design editor" description="Choose a personal project to open its editable artboard." />
+    {projects.error ? <Callout tone="error">{projects.error}</Callout> : projects.loading ? <Loading /> :
+      projects.value?.some((project) => !project.workspace_id) ? <div className="toolbar-row">
+        <Field label="Personal project"><select className="input" defaultValue="" onChange={(event) => {
+          if (event.target.value) router.push(`/editor?${new URLSearchParams({ project: event.target.value, ...(asset ? { asset } : {}) })}`);
+        }}><option value="">Choose project…</option>
+          {projects.value.filter((project) => !project.workspace_id).map((project) => <option value={project.id} key={project.id}>{project.title}</option>)}
+        </select></Field>
+      </div> : <Empty title="Create a personal project" detail="An artboard is saved with its project. Project activity and review links stay with the project.">
+        <ActionLink href="/projects?create=1">New project</ActionLink></Empty>}
+  </main>;
 }
 
-export default function DesignEditor({ project }: { project: string }) {
-  const [design, setDesign] = useState(base);
-  const [revision, setRevision] = useState(0);
-  const [selected, setSelected] = useState('');
-  const [past, setPast] = useState<EditorDocument[]>([]);
-  const [future, setFuture] = useState<EditorDocument[]>([]);
-  const [safeZone, setSafeZone] = useState(false);
-  const [colors, setColors] = useState<string[]>([]);
-  const [status, setStatus] = useState('');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const layer = design.layers.find((item) => item.id === selected);
+export default function DesignEditor({ project, asset }: { project: string; asset?: string }) {
+  if (!project) return <EditorProjectPicker asset={asset} />;
+  if (!/^[0-9a-f]{32}$/.test(project)) return <main className="sheet"><Empty title="Editor unavailable" detail="Choose a valid personal project." /></main>;
+  return <CanvasWorkspace project={project} incoming={asset && /^[0-9a-f]{32}$/.test(asset) ? asset : undefined} />;
+}
 
-  useEffect(() => {
-    if (!project) return;
-    let active = true;
-    loadEditor(project).then((result) => {
-      if (active) { setDesign(result.document); setRevision(result.revision); }
-    }).catch((cause) => { if (active) setError(errorMessage(cause, 'Editor could not be loaded.')); });
-    listBrandKits().then((value) => {
-      if (active) setColors([...new Set(value.flatMap((kit) => kit.palette))]);
-    }).catch(() => {});
-    return () => { active = false; };
+function CanvasWorkspace({ project, incoming }: { project: string; incoming?: string }) {
+  const [draft, setDraft] = useState<Draft>();
+  const [selected, setSelected] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [saved, setSaved] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [paintedDocument, setPaintedDocument] = useState<EditorDocument>();
+  const [imageIssue, setImageIssue] = useState(false);
+  const [saveIssue, setSaveIssue] = useState('');
+  const [loadIssue, setLoadIssue] = useState('');
+  const [notice, setNotice] = useState('');
+  const [conflict, setConflict] = useState(false);
+  const [zoom, setZoom] = useState(100);
+  const [fit, setFit] = useState(true);
+  const [safeZone, setSafeZone] = useState(false);
+  const [preview, setPreview] = useState('');
+  const [resetPrompt, setResetPrompt] = useState(false);
+  const [drag, setDrag] = useState<Drag>();
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const upload = useRef<HTMLInputElement>(null);
+  const request = useRef<AbortController | null>(null);
+  const inFlight = useRef(false);
+  const projectData = useResource(project, useCallback((signal) => getDesignProject(project, signal), [project]));
+  const kits = useResource('editor-colors', listBrandKits);
+  const colors = [...new Set((kits.value ?? []).flatMap((kit) => kit.palette))].slice(0, 14);
+  const design = draft?.design;
+  const painted = !!design && paintedDocument === design;
+  const layer = design?.layers.find((item) => item.id === selected);
+  const dirty = !!design && saved !== JSON.stringify(design);
+  const selectedVisible = !!layer && !layer.hidden;
+
+  const load = useCallback((insert?: string) => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    return loadEditor(project, controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      const document = result.document;
+      setSaved(JSON.stringify(document)); setRevision(result.revision);
+      const imported = insert && !document.layers.some((item) => item.asset_id === insert) && document.layers.length < 24 ? makeLayer('image', insert) : undefined;
+      setSelected(imported?.id ?? '');
+      setDraft({ design: imported ? { ...document, layers: [...document.layers, imported] } : document, past: imported ? [document] : [], future: [] });
+      setLoadIssue(''); setSaveIssue(''); setConflict(false); setNotice('');
+    }).catch((cause) => { if (!controller.signal.aborted) setLoadIssue(errorMessage(cause, 'Could not open the editor.')); });
   }, [project]);
 
   useEffect(() => {
-    let active = true;
-    async function paint() {
-      const context = canvas.current?.getContext('2d');
-      if (!context) return;
-      const layers = await Promise.all(design.layers.map(async (item) => {
-        const image = item.asset_id ? await loadImage(item.asset_id) : null;
-        return { item, image };
-      }));
-      if (!active) return;
-      context.clearRect(0, 0, design.width, design.height);
-      context.fillStyle = '#ffffff';
-      context.fillRect(0, 0, design.width, design.height);
-      for (const { item, image } of layers) {
-        context.save();
-        context.beginPath();
-        context.rect(item.x, item.y, item.width, item.height);
-        context.clip();
-        context.fillStyle = item.color;
-        if (image) {
-          const fit = item.fit === 'cover' ? Math.max : Math.min;
-          const scale = fit(item.width / image.naturalWidth, item.height / image.naturalHeight);
-          const w = image.naturalWidth * scale; const h = image.naturalHeight * scale;
-          context.drawImage(image, item.x + (item.width - w) / 2, item.y + (item.height - h) / 2, w, h);
-        } else if (item.type === 'text') {
-          context.font = `${item.font_size}px ${item.font}`;
-          context.textBaseline = 'top';
-          item.text.split('\n').forEach((line, index) =>
-            context.fillText(line, item.x, item.y + index * item.font_size * 1.2, item.width));
-        } else context.fillRect(item.x, item.y, item.width, item.height);
-        context.restore();
-      }
-    }
-    paint().catch((cause) => { if (active) setError(errorMessage(cause, 'A layer could not be rendered.')); });
-    return () => { active = false; };
+    void load(incoming);
+    return () => { request.current?.abort(); clearCanvasCache(); };
+  }, [incoming, load]);
+
+  useEffect(() => {
+    if (!design || !canvas.current) return;
+    let cancelled = false;
+    const element = canvas.current;
+    void paint(element, design, () => cancelled).then((missing) => {
+      if (!cancelled) { setPaintedDocument(design); setImageIssue(missing); }
+    });
+    return () => { cancelled = true; };
   }, [design]);
 
-  function change(next: EditorDocument) {
-    setPast((items) => [...items.slice(-29), design]); setFuture([]); setDesign(next); setStatus('');
-  }
-  function edit(patch: Partial<EditorLayer>) {
-    change({ ...design, layers: design.layers.map((item) => item.id === selected ? { ...item, ...patch } : item) });
-  }
-  function add(type: EditorLayer['type'], asset: string | null = null) {
-    const id = crypto.randomUUID().replace(/-/g, '');
-    change({ ...design, layers: [...design.layers, { id, type, asset_id: asset,
-      x: 60, y: 60, width: type === 'image' ? 720 : 360, height: type === 'image' ? 540 : 120,
-      text: type === 'text' ? 'Headline' : '', color: '#253c8a', font_size: 48, font: 'sans-serif', fit: 'cover' }] });
-    setSelected(id);
-  }
-  function reorder(step: number) {
-    const index = design.layers.findIndex((item) => item.id === selected);
-    const target = index + step;
-    if (index < 0 || target < 0 || target >= design.layers.length) return;
-    const layers = [...design.layers];
-    [layers[index], layers[target]] = [layers[target], layers[index]];
-    change({ ...design, layers });
-  }
-  async function save() {
-    setBusy(true); setError('');
-    try { setRevision((await saveEditor(project, design, revision)).revision); setStatus('Design saved.'); }
-    catch (cause) { setError(errorMessage(cause, 'Could not save design.')); }
-    finally { setBusy(false); }
+  function mutate(transform: (document: EditorDocument) => EditorDocument) {
+    setDraft((value) => {
+      if (!value) return value;
+      const design = transform(value.design);
+      if (design === value.design) return value;
+      return { design, past: [...value.past.slice(-29), value.design], future: [] };
+    });
+    setNotice('');
   }
 
-  if (!project) return <main className="p-6 text-gray-900"><Link className="text-indigo-700 underline" href="/dashboard">Choose a project on the dashboard</Link></main>;
-  return (
-    <main className="mx-auto w-full max-w-6xl p-5 text-gray-900">
-      <h1 className="mb-4 text-2xl font-semibold">Design editor</h1>
-      <div className="mb-4 flex flex-wrap gap-2">
-        <button className={control} onClick={() => add('text')} disabled={design.layers.length >= 24}>Add text</button>
-        <button className={control} onClick={() => add('shape')} disabled={design.layers.length >= 24}>Add rectangle</button>
-        <label className={control}>Image layer
-          <input type="file" accept="image/png,image/jpeg,image/webp" disabled={busy || design.layers.length >= 24}
-            className="ml-2 w-44" onChange={async (event) => {
-              const file = event.target.files?.[0];
-              if (!file) return;
-              setBusy(true); setError('');
-              try { add('image', await uploadAsset(file)); }
-              catch (cause) { setError(errorMessage(cause, 'Image could not be loaded.')); }
-              finally { setBusy(false); }
-            }} /></label>
-        <select className={control} aria-label="Canvas size" value={Object.keys(sizes).find(
-          (name) => sizes[name as keyof typeof sizes].join('x') === `${design.width}x${design.height}`) ?? ''}
-          onChange={(event) => {
-            const [width, height] = sizes[event.target.value as keyof typeof sizes];
-            change({ ...design, width, height });
-          }}>{Object.keys(sizes).map((name) => <option key={name}>{name}</option>)}</select>
-        <button className={control} aria-pressed={safeZone} onClick={() => setSafeZone((value) => !value)}>Safe zone</button>
-        <button className={control} disabled={!past.length} onClick={() => {
-          setFuture([design, ...future]); setDesign(past[past.length - 1]); setPast(past.slice(0, -1));
-        }}>Undo</button>
-        <button className={control} disabled={!future.length} onClick={() => {
-          setPast([...past, design]); setDesign(future[0]); setFuture(future.slice(1));
-        }}>Redo</button>
-        <button className={control} disabled={busy} onClick={() => void save()}>Save design</button>
-        <button className={control} onClick={() => {
-          if (!canvas.current) return;
-          const link = document.createElement('a'); link.download = 'codai-design.png';
-          link.href = canvas.current.toDataURL('image/png'); link.click();
-        }}>Export PNG</button>
+  function edit(id: string, changes: Partial<EditorLayer>) {
+    mutate((document) => ({ ...document, layers: document.layers.map((item) => item.id === id ? { ...item, ...changes } : item) }));
+  }
+
+  function add(type: EditorLayer['type'], asset: string | null = null) {
+    if (!design || design.layers.length >= 24) return;
+    const next = makeLayer(type, asset);
+    mutate((document) => document.layers.length < 24 ? { ...document, layers: [...document.layers, next] } : document);
+    setSelected(next.id);
+  }
+
+  const undo = useCallback(() => setDraft((value) => !value?.past.length ? value : ({
+    design: value.past.at(-1)!, past: value.past.slice(0, -1), future: [value.design, ...value.future],
+  })), []);
+  const redo = useCallback(() => setDraft((value) => !value?.future.length ? value : ({
+    design: value.future[0], past: [...value.past, value.design], future: value.future.slice(1),
+  })), []);
+
+  const save = useCallback(async () => {
+    if (!design || inFlight.current || conflict || !dirty) return;
+    inFlight.current = true; setBusy(true); setSaveIssue('');
+    try {
+      const result = await saveEditor(project, design, revision);
+      setSaved(JSON.stringify(design)); setRevision(result.revision); setNotice('Design saved.');
+    } catch (cause) {
+      setConflict(cause instanceof ApiIssue && cause.code === 'DOCUMENT_CHANGED');
+      setSaveIssue(errorMessage(cause, 'Saving failed. Retry before leaving the editor.'));
+    } finally { inFlight.current = false; setBusy(false); }
+  }, [conflict, design, dirty, project, revision]);
+
+  useEffect(() => {
+    if (!dirty || busy || conflict || saveIssue) return;
+    const timer = setTimeout(() => void save(), 800);
+    return () => clearTimeout(timer);
+  }, [busy, conflict, dirty, save, saveIssue]);
+
+  useEffect(() => {
+    const keys = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey)) return;
+      const key = event.key.toLowerCase();
+      if (key === 's') { event.preventDefault(); void save(); }
+      if (key === 'z' && !(event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement)) {
+        event.preventDefault(); if (event.shiftKey) redo(); else undo();
+      }
+    };
+    window.addEventListener('keydown', keys);
+    return () => window.removeEventListener('keydown', keys);
+  }, [redo, save, undo]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const before = (event: BeforeUnloadEvent) => { event.preventDefault(); };
+    const navigate = (event: MouseEvent) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0 || !(event.target instanceof Element)) return;
+      const link = event.target.closest<HTMLAnchorElement>('a[href]');
+      if (!link || link.target || link.hasAttribute('download') || link.href === location.href || link.hash === '#workspace-content') return;
+      if (!window.confirm('This design has unsaved edits. Leave the editor?')) { event.preventDefault(); event.stopPropagation(); }
+    };
+    window.addEventListener('beforeunload', before);
+    document.addEventListener('click', navigate, true);
+    return () => { window.removeEventListener('beforeunload', before); document.removeEventListener('click', navigate, true); };
+  }, [dirty]);
+
+  const clamp = (number: number, lower: number, upper: number) => Math.max(lower, Math.min(upper, Math.round(number)));
+  function startDrag(event: ReactPointerEvent<HTMLElement>, target: EditorLayer, kind: Drag['kind']) {
+    if (target.locked || !canvas.current || !design || event.button !== 0) return;
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setSelected(target.id);
+    setDrag({ id: target.id, kind, x: event.clientX, y: event.clientY, currentX: 0, currentY: 0,
+      scale: design.width / canvas.current.getBoundingClientRect().width });
+  }
+  function finishDrag() {
+    const active = design?.layers.find((item) => item.id === drag?.id);
+    if (active && drag) {
+      const dx = drag.currentX * drag.scale;
+      const dy = drag.currentY * drag.scale;
+      if (dx || dy) edit(active.id, drag.kind === 'move' ?
+        { x: clamp(active.x + dx, -4096, 4096), y: clamp(active.y + dy, -4096, 4096) } :
+        { width: clamp(active.width + dx, 1, 4096), height: clamp(active.height + dy, 1, 4096) });
+    }
+    setDrag(undefined);
+  }
+  function exportImage() {
+    if (!canvas.current || imageIssue || !painted) return;
+    const link = document.createElement('a');
+    link.download = 'codai-design.png'; link.href = canvas.current.toDataURL('image/png'); link.click();
+  }
+
+  if (!design) return <main className="sheet">
+    <Heading title="Design editor" />
+    {loadIssue ? <Callout tone="error">{loadIssue} <Button onClick={() => void load(incoming)}>Try again</Button></Callout> : <Loading label="Opening design…" />}
+  </main>;
+
+  const moveLayer = (step: number) => mutate((value) => {
+    const index = value.layers.findIndex((item) => item.id === selected);
+    const next = index + step;
+    if (index < 0 || next < 0 || next >= value.layers.length) return value;
+    const layers = value.layers.slice();
+    [layers[index], layers[next]] = [layers[next], layers[index]];
+    return { ...value, layers };
+  });
+  return <main className="editor">
+    <header className="editor-head">
+      <div className="inline-actions">
+        <Link className="control control--icon" data-variant="ghost" href={`/projects/${project}`} aria-label="Back to project"><ArrowLeft /></Link>
+        <div><h1>{projectData.value?.title ?? 'Design editor'}</h1><p className="meta" role="status">{conflict ? 'Conflict' : busy ? 'Saving…' : dirty ? 'Unsaved changes' : 'Saved'}</p></div>
       </div>
-      {error && <p role="alert" className="mb-2 text-red-700">{error}</p>}
-      {status && <p role="status" className="mb-2 text-indigo-700">{status}</p>}
-      <div className="grid items-start gap-4 md:grid-cols-[minmax(0,1fr)_15rem]">
-        <div className="relative mx-auto max-w-full border border-gray-300 bg-white">
-          <canvas className="block max-h-[65vh] max-w-full object-contain" ref={canvas} width={design.width} height={design.height} aria-label="Design canvas" />
-          {safeZone && <div className="pointer-events-none absolute inset-x-[8%] inset-y-[12%] border-2 border-dashed border-indigo-600" />}
+      <div className="inline-actions">
+        <IconButton label="Undo" disabled={!draft?.past.length} onClick={undo}><Undo2 /></IconButton>
+        <IconButton label="Redo" disabled={!draft?.future.length} onClick={redo}><Redo2 /></IconButton>
+        <Button disabled={!dirty || busy || conflict} onClick={() => void save()}>Save design</Button>
+        <Button disabled={!painted || imageIssue} onClick={() => { if (canvas.current) setPreview(canvas.current.toDataURL()); }}>Preview</Button>
+        <Button variant="primary" disabled={!painted || imageIssue} onClick={exportImage}><Download /> Export PNG</Button>
+      </div>
+    </header>
+    {(saveIssue || loadIssue || imageIssue || notice) && <div className="editor-notice">
+      {saveIssue && <Callout tone="error">{saveIssue} <div className="inline-actions mt-2">{conflict ? <Button onClick={() => setResetPrompt(true)}>Reload latest</Button> :
+        <Button onClick={() => void save()}>Retry save</Button>}</div></Callout>}
+      {loadIssue && <Callout tone="error">{loadIssue}</Callout>}
+      {imageIssue && <Callout tone="warning">An image layer is missing. Replace or hide it before exporting.</Callout>}
+      {notice && !dirty && <p className="meta" role="status">{notice}</p>}
+    </div>}
+    <div className="editor-grid">
+      <aside className="editor-tools">
+        <h2 className="eyebrow">Tools</h2>
+        <div className="editor-add inline-actions">
+          <IconButton label="Add text" disabled={design.layers.length >= 24} onClick={() => add('text')}><Type /></IconButton>
+          <IconButton label="Add rectangle" disabled={design.layers.length >= 24} onClick={() => add('shape')}><Square /></IconButton>
+          <IconButton label="Upload image layer" disabled={design.layers.length >= 24} onClick={() => upload.current?.click()}><ImagePlus /></IconButton>
+          <input ref={upload} type="file" className="hidden" aria-label="Image layer file" accept="image/png,image/jpeg,image/webp" onChange={async (event) => {
+            const file = event.target.files?.[0]; event.target.value = '';
+            if (!file) return;
+            try { add('image', await uploadAsset(file)); } catch (cause) { setLoadIssue(errorMessage(cause, 'Could not upload image.')); }
+          }} />
         </div>
-        <aside className="space-y-3 rounded-lg border border-gray-200 bg-white p-3 text-sm">
-          <h2 className="font-semibold">Layers</h2>
-          {design.layers.map((item, index) => <button className={`block w-full rounded px-2 py-1 text-left ${selected === item.id ? 'bg-indigo-100' : ''}`}
-            key={item.id} onClick={() => setSelected(item.id)}>{index + 1}. {item.type} {item.type === 'text' ? item.text.slice(0, 18) : ''}</button>)}
-          {layer && <div className="grid grid-cols-2 gap-2">
-            {(['x', 'y', 'width', 'height'] as const).map((name) => <label key={name} className="capitalize">{name}
-              <input type="number" className="w-full rounded border p-1" min={name.length > 1 ? 1 : -4096}
-                max={4096} value={layer[name]} onChange={(event) => edit({ [name]: Number(event.target.value) })} /></label>)}
-            {layer.type === 'text' && <>
-              <textarea aria-label="Layer text" maxLength={500} className="col-span-2 rounded border p-1" value={layer.text} onChange={(e) => edit({ text: e.target.value })} />
-              <select className={control} aria-label="Font family" value={layer.font} onChange={(e) => edit({ font: e.target.value as EditorLayer['font'] })}>
-                <option value="sans-serif">Sans serif</option><option value="serif">Serif</option><option value="monospace">Monospace</option>
-              </select>
-              <input type="number" aria-label="Font size" className="rounded border p-1" min={8} max={300} value={layer.font_size}
-                onChange={(e) => edit({ font_size: Number(e.target.value) })} />
-            </>}
-            {layer.type === 'image' ? <select className={control} aria-label="Image crop" value={layer.fit} onChange={(e) => edit({ fit: e.target.value as EditorLayer['fit'] })}>
-              <option value="cover">Crop to fill</option><option value="contain">Fit whole image</option></select>
-              : <input type="color" aria-label="Layer color" value={layer.color} onChange={(e) => edit({ color: e.target.value })} />}
-            <div className="col-span-2 flex flex-wrap gap-1">{colors.map((color) => <button key={color} className="h-5 w-5 rounded border"
-              aria-label={`Use brand color ${color}`} style={{ backgroundColor: color }} onClick={() => edit({ color })} />)}</div>
-            <button className={control} onClick={() => reorder(-1)}>Send back</button>
-            <button className={control} onClick={() => reorder(1)}>Bring forward</button>
-            <button className={control} onClick={() => { change({ ...design, layers: design.layers.filter((item) => item.id !== selected) }); setSelected(''); }}>
-              Remove layer
-            </button>
+        <h2 className="eyebrow mt-4">Layers</h2>
+        {design.layers.length ? <ol className="editor-layers">{[...design.layers].reverse().map((item) =>
+          <li key={item.id}><button className="layer-select" type="button" aria-pressed={item.id === selected} onClick={() => setSelected(item.id)}>
+            {item.type === 'text' ? <Type size={13} /> : item.type === 'shape' ? <Square size={13} /> : <ImagePlus size={13} />}
+            <span>{item.type === 'text' ? item.text.split('\n')[0] || 'Text layer' : item.type === 'shape' ? 'Rectangle' : 'Image'}</span>{item.locked && <Lock size={12} />}{item.hidden && <EyeOff size={12} />}</button></li>)}</ol> :
+          <p className="meta mt-2">Add a text, image, or shape layer.</p>}
+      </aside>
+      <section className="editor-stage" aria-label="Artboard">
+        <div className="artboard-frame" style={{ width: fit ? `min(100%, ${Math.min(640, 540 * design.width / design.height)}px)` : `${design.width * zoom / 100}px` }}>
+          <canvas ref={canvas} width={design.width} height={design.height} className="artboard" aria-label="Design canvas" />
+          {safeZone && <div className="artboard-safe" aria-hidden="true" />}
+          {design.layers.filter((item) => !item.hidden).map((item) => {
+            const moving = drag?.id === item.id && drag.kind === 'move';
+            const resizing = drag?.id === item.id && drag.kind === 'resize';
+            return <div key={item.id} aria-hidden="true" className="layer-handle" data-selected={item.id === selected} data-locked={item.locked}
+              style={{ left: `${(item.x + (moving ? drag.currentX * drag.scale : 0)) / design.width * 100}%`,
+                top: `${(item.y + (moving ? drag.currentY * drag.scale : 0)) / design.height * 100}%`,
+                width: `${Math.max(1, item.width + (resizing ? drag.currentX * drag.scale : 0)) / design.width * 100}%`,
+                height: `${Math.max(1, item.height + (resizing ? drag.currentY * drag.scale : 0)) / design.height * 100}%`,
+                transform: `rotate(${item.rotation ?? 0}deg)` }}
+              onPointerDown={(event) => startDrag(event, item, 'move')}
+              onPointerMove={(event) => { if (drag?.id === item.id) setDrag({ ...drag, currentX: event.clientX - drag.x, currentY: event.clientY - drag.y }); }}
+              onPointerUp={finishDrag} onPointerCancel={() => setDrag(undefined)}>
+              {item.id === selected && !item.locked && <span className="resize-handle" onPointerDown={(event) => startDrag(event, item, 'resize')} />}
+            </div>;
+          })}
+        </div>
+      </section>
+      <aside className="editor-properties">
+        <h2 className="eyebrow">Properties</h2>
+        {layer ? <>
+          <div className="inline-actions mt-2">
+            <IconButton label={layer.hidden ? 'Show layer' : 'Hide layer'} onClick={() => edit(layer.id, { hidden: !layer.hidden })}>{layer.hidden ? <EyeOff /> : <Eye />}</IconButton>
+            <IconButton label={layer.locked ? 'Unlock layer' : 'Lock layer'} onClick={() => edit(layer.id, { locked: !layer.locked })}>{layer.locked ? <Lock /> : <Unlock />}</IconButton>
+            <IconButton label="Duplicate layer" disabled={design.layers.length >= 24} onClick={() => {
+              const copied = { ...layer, id: crypto.randomUUID().replace(/-/g, ''), x: Math.min(4096, layer.x + 15), y: Math.min(4096, layer.y + 15) };
+              mutate((value) => ({ ...value, layers: [...value.layers, copied] })); setSelected(copied.id);
+            }}><Copy /></IconButton>
+            <IconButton label="Remove layer" disabled={layer.locked} onClick={() => { mutate((value) => ({ ...value, layers: value.layers.filter((item) => item.id !== selected) })); setSelected(''); }}><Trash2 /></IconButton>
+          </div>
+          <div className="property-grid">
+            {([['x', 'X', -4096, 4096], ['y', 'Y', -4096, 4096], ['width', 'Width', 1, 4096], ['height', 'Height', 1, 4096], ['rotation', 'Rotation', -360, 360]] as const)
+              .map(([key, label, min, max]) => <Field key={key} label={label}><input className="input" type="number" min={min} max={max}
+                disabled={layer.locked} value={layer[key] ?? 0} onChange={(event) => edit(layer.id, { [key]: clamp(Number(event.target.value), min, max) })} /></Field>)}
+            <Field label="Opacity (%)"><input className="input" type="number" min={0} max={100} disabled={layer.locked}
+              value={Math.round((layer.opacity ?? 1) * 100)} onChange={(event) => edit(layer.id, { opacity: clamp(Number(event.target.value), 0, 100) / 100 })} /></Field>
+          </div>
+          {selectedVisible && layer.type === 'text' && <div className="stacked mt-3">
+            <Field label="Layer text"><textarea className="input" rows={3} maxLength={500} disabled={layer.locked} value={layer.text} onChange={(event) => edit(layer.id, { text: event.target.value })} /></Field>
+            <Field label="Font family"><select className="input" disabled={layer.locked} value={layer.font} onChange={(event) => edit(layer.id, { font: event.target.value as EditorLayer['font'] })}>
+              <option value="sans-serif">Sans serif</option><option value="serif">Serif</option><option value="monospace">Monospace</option></select></Field>
+            <Field label="Font size"><input className="input" type="number" min={8} max={300} disabled={layer.locked} value={layer.font_size}
+              onChange={(event) => edit(layer.id, { font_size: clamp(Number(event.target.value), 8, 300) })} /></Field>
           </div>}
-        </aside>
+          {layer.type === 'image' ? <div className="mt-3"><Field label="Image crop"><select className="input" disabled={layer.locked} value={layer.fit}
+            onChange={(event) => edit(layer.id, { fit: event.target.value as EditorLayer['fit'] })}><option value="cover">Crop to fill</option><option value="contain">Fit whole image</option></select></Field></div> :
+            <div className="inline-actions mt-3"><Field label="Layer color"><input type="color" disabled={layer.locked} value={layer.color} onChange={(event) => edit(layer.id, { color: event.target.value })} /></Field>
+              {colors.map((color) => <button key={color} className="color-copy" title={color} aria-label={`Use brand color ${color}`}
+                disabled={layer.locked} style={{ backgroundColor: color }} onClick={() => edit(layer.id, { color })} />)}</div>}
+          <div className="inline-actions mt-3">
+            <IconButton label="Send layer back" disabled={layer.locked} onClick={() => moveLayer(-1)}><ArrowDown /></IconButton>
+            <IconButton label="Bring layer forward" disabled={layer.locked} onClick={() => moveLayer(1)}><ArrowUp /></IconButton>
+          </div>
+        </> : <p className="meta mt-2">Select a layer to adjust its size, position, or appearance.</p>}
+      </aside>
+    </div>
+    <footer className="editor-foot">
+      <div className="inline-actions"><span className="meta">{design.width} × {design.height}</span>
+        <select className="input" aria-label="Canvas size" value={Object.keys(sizes).find((name) => sizes[name].join('x') === `${design.width}x${design.height}`) ?? ''}
+          onChange={(event) => { const size = sizes[event.target.value]; if (size) mutate((value) => ({ ...value, width: size[0], height: size[1] })); }}>
+          <option value="" disabled>Custom</option>{Object.keys(sizes).map((name) => <option key={name}>{name}</option>)}</select>
+        <Button aria-pressed={safeZone} onClick={() => setSafeZone(!safeZone)}>Safe zone</Button>
       </div>
-    </main>
-  );
+      <div className="inline-actions"><IconButton label="Zoom out" onClick={() => { setFit(false); setZoom(Math.max(20, zoom - 20)); }}><Minus /></IconButton>
+        <span className="meta">{fit ? 'Fit' : `${zoom}%`}</span>
+        <IconButton label="Zoom in" onClick={() => { setFit(false); setZoom(Math.min(200, zoom + 20)); }}><Plus /></IconButton>
+        <IconButton label="Fit canvas" onClick={() => setFit(true)}><Maximize /></IconButton>
+      </div>
+    </footer>
+    <Dialog open={!!preview} onClose={() => setPreview('')} title="Design preview" wide>
+      {preview && <Preview src={preview} alt="Artboard preview" fit="contain" />}
+    </Dialog>
+    <Dialog open={resetPrompt} title="Reload latest version?" onClose={() => setResetPrompt(false)}>
+      <p>Your local edits will be discarded. Export first if you need to keep a copy.</p>
+      <Button variant="danger" className="mt-4" onClick={() => { setResetPrompt(false); void load(); }}>Discard edits and reload</Button>
+    </Dialog>
+  </main>;
 }
