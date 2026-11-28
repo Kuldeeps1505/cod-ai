@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.lock
+      - run: pip install --require-hashes -r backend/requirements-dev.lock
+      - run: ruff check backend scripts ops/load && ruff format --check backend scripts ops/load
+      - run: mypy --config-file backend/pyproject.toml backend/src backend/main.py
+      - run: pytest -m "not integration" backend/tests
+      - run: bandit -q -r backend/src backend/main.py -ll -ii
+      - run: pip-audit --disable-pip --require-hashes -r backend/requirements.lock
+
+  frontend:
+    runs-on: ubuntu-latest
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.lock
+      - run: npm --prefix frontend ci
+      - run: pip install --require-hashes -r backend/requirements-dev.lock
+      - run: npm --prefix frontend run lint
+      - run: npm --prefix frontend run typecheck
+      - run: npm --prefix frontend audit --audit-level=high
+      - run: npm --prefix frontend run build
+      - run: npm --prefix frontend exec -- playwright install --with-deps chromium
+      - run: npm --prefix frontend test
+      - if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: playwright-failures
+          path: frontend/test-results/
+
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.lock
+      - run: pip install --require-hashes -r backend/requirements-dev.lock
+      - run: python scripts/dev_env.py
+      - name: Run real PostgreSQL, Redis and MinIO
+        run: |
+          docker compose config --quiet
+          docker compose -f compose.yaml -f ops/integration-compose.yaml up -d --build --wait postgres redis minio
+          set -a
+          source .env
+          set +a
+          CODAI_TEST_DATABASE_URL="postgresql://codai:${POSTGRES_PASSWORD}@127.0.0.1:55439/codai" \
+          CODAI_TEST_REDIS_URL=redis://127.0.0.1:56379/0 \
+          CODAI_TEST_S3_ENDPOINT=http://127.0.0.1:59000 \
+            pytest -m integration backend/tests
+      - if: always()
+        run: docker compose -f compose.yaml -f ops/integration-compose.yaml down

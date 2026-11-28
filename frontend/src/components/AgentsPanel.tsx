@@ -2,11 +2,13 @@
 import { useState, useRef } from 'react';
 import {
   RefreshCw, GitCompare, TrendingUp, Upload,
-  Loader2, Download, ChevronRight, Sparkles, CheckCircle, AlertCircle
+  Loader2, Download, Sparkles, CheckCircle, AlertCircle
 } from 'lucide-react';
 import { runRefinementLoop, runABTest, runTrendGenerate, runBatchAgent } from '@/lib/api';
 
-const IMG = (filename: string) => `http://localhost:8000/outputs/${filename}`;
+import { assetUrl, errorMessage, saveVariantPreference, type RefinementResult, type VariantResult, type TrendResult, type BatchResult } from '@/lib/api';
+
+const IMG = assetUrl;
 
 type Tab = 'refine' | 'ab' | 'trend' | 'batch';
 
@@ -62,7 +64,7 @@ function RefinementTab() {
   const [prompt, setPrompt] = useState('');
   const [iterations, setIterations] = useState(3);
   const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<any>(null);
+  const [result, setResult] = useState<RefinementResult | null>(null);
   const [error, setError] = useState('');
 
   const run = async () => {
@@ -71,8 +73,8 @@ function RefinementTab() {
     try {
       const data = await runRefinementLoop(prompt, iterations);
       setResult(data);
-    } catch (e: any) {
-      setError(e?.response?.data?.detail || 'Agent failed. Check the backend console.');
+    } catch (e) {
+      setError(errorMessage(e, 'Agent failed. Check the backend console.'));
     } finally { setLoading(false); }
   };
 
@@ -118,7 +120,7 @@ function RefinementTab() {
             Results — {result.iterations.length} rounds
           </p>
           <div className="grid grid-cols-1 gap-4">
-            {result.iterations.map((it: any) => (
+            {result.iterations.map((it) => (
               <div key={it.round} className="rounded-xl border border-gray-100 overflow-hidden bg-white shadow-sm">
                 <div className="flex items-center gap-2 px-4 py-2 bg-gray-50 border-b border-gray-100">
                   <span className="text-xs font-bold text-indigo-600 uppercase">Round {it.round}</span>
@@ -130,7 +132,7 @@ function RefinementTab() {
                 </div>
                 <img src={IMG(it.image)} alt={`Round ${it.round}`} className="w-full h-auto" />
                 <p className="text-xs text-gray-500 px-4 py-3 italic leading-relaxed border-t border-gray-100">
-                  "{it.prompt.slice(0, 160)}…"
+                  &ldquo;{it.prompt.slice(0, 160)}…&rdquo;
                 </p>
                 <div className="px-4 pb-4">
                   <a href={IMG(it.image)} download
@@ -152,17 +154,19 @@ function RefinementTab() {
 function ABTestTab() {
   const [prompt, setPrompt] = useState('');
   const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<any>(null);
+  const [result, setResult] = useState<VariantResult | null>(null);
   const [error, setError] = useState('');
+  const [comment, setComment] = useState('');
+  const [preference, setPreference] = useState('');
 
   const run = async () => {
     if (!prompt.trim()) return;
-    setLoading(true); setError(''); setResult(null);
+    setLoading(true); setError(''); setResult(null); setPreference('');
     try {
       const data = await runABTest(prompt);
       setResult(data);
-    } catch (e: any) {
-      setError(e?.response?.data?.detail || 'Agent failed. Check the backend console.');
+    } catch (e) {
+      setError(errorMessage(e, 'Agent failed. Check the backend console.'));
     } finally { setLoading(false); }
   };
 
@@ -193,6 +197,9 @@ function ABTestTab() {
       {result && (
         <div className="space-y-4">
           <p className="text-xs font-bold text-gray-500 uppercase tracking-widest">A/B Comparison</p>
+          <label className="block text-xs">Comment on your preference<input maxLength={1000} value={comment}
+            onChange={(event) => setComment(event.target.value)} className="mt-1 w-full rounded border p-2" /></label>
+          {preference && <p role="status" className="text-xs text-indigo-700">Preference saved for {preference}.</p>}
           <div className="grid grid-cols-2 gap-4">
             {(['variant_a', 'variant_b'] as const).map((key, i) => {
               const v = result[key];
@@ -205,7 +212,14 @@ function ABTestTab() {
                   <p className="text-xs text-gray-400 italic px-3 py-2 leading-relaxed border-t border-gray-100">
                     {v.prompt.slice(0, 100)}…
                   </p>
-                  <div className="px-3 pb-3">
+                  <div className="space-y-2 px-3 pb-3">
+                    <button className="w-full rounded-lg border border-indigo-200 py-2 text-xs text-indigo-700" type="button"
+                      onClick={async () => {
+                        try {
+                          await saveVariantPreference(result.group_id, key, comment);
+                          setPreference(i === 0 ? 'A' : 'B');
+                        } catch (cause) { setError(errorMessage(cause, 'Could not save preference.')); }
+                      }}>Prefer {i === 0 ? 'A' : 'B'}</button>
                     <a href={IMG(v.image)} download
                       className="flex items-center justify-center gap-1 w-full py-2 rounded-lg bg-gray-100 text-gray-700 text-xs font-semibold hover:bg-gray-200 transition-colors">
                       <Download className="w-3 h-3" /> Download Variant {i === 0 ? 'A' : 'B'}
@@ -226,7 +240,7 @@ function ABTestTab() {
 function TrendTab() {
   const [prompt, setPrompt] = useState('');
   const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<any>(null);
+  const [result, setResult] = useState<TrendResult | null>(null);
   const [error, setError] = useState('');
 
   const run = async () => {
@@ -235,8 +249,8 @@ function TrendTab() {
     try {
       const data = await runTrendGenerate(prompt);
       setResult(data);
-    } catch (e: any) {
-      setError(e?.response?.data?.detail || 'Agent failed. Check the backend console.');
+    } catch (e) {
+      setError(errorMessage(e, 'Agent failed. Check the backend console.'));
     } finally { setLoading(false); }
   };
 
@@ -267,7 +281,7 @@ function TrendTab() {
       {result && (
         <div className="space-y-4">
           <div className="bg-amber-50 border border-amber-200 rounded-xl p-4">
-            <p className="text-xs font-bold text-amber-700 uppercase tracking-wider mb-2">Trends Injected</p>
+            <p className="text-xs font-bold text-amber-700 uppercase tracking-wider mb-2">{result.trend_source || 'Design references'}</p>
             <div className="flex flex-wrap gap-2">
               {result.trends_injected.map((t: string) => (
                 <span key={t} className="px-2.5 py-1 bg-amber-100 text-amber-800 text-xs font-medium rounded-full border border-amber-200">
@@ -301,7 +315,7 @@ Summer Solstice Festival,flyer,vibrant retro,pastel sunset,2:3,playful`;
 function BatchTab() {
   const [file, setFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<any>(null);
+  const [result, setResult] = useState<BatchResult | null>(null);
   const [error, setError] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -311,8 +325,8 @@ function BatchTab() {
     try {
       const data = await runBatchAgent(file);
       setResult(data);
-    } catch (e: any) {
-      setError(e?.response?.data?.detail || 'Agent failed. Check the backend console.');
+    } catch (e) {
+      setError(errorMessage(e, 'Agent failed. Check the backend console.'));
     } finally { setLoading(false); }
   };
 
@@ -379,21 +393,21 @@ function BatchTab() {
             </div>
           </div>
 
-          <a href={`http://localhost:8000/outputs/${result.zip_url}`} download
+          <a href={assetUrl(result.zip_url, true)} download
             className="flex items-center justify-center gap-2 w-full py-3 rounded-xl bg-green-600 text-white font-bold text-sm hover:bg-green-700 transition-colors shadow-md">
             <Download className="w-4 h-4" /> Download All ({result.total} images)
           </a>
 
           <div className="space-y-2">
             <p className="text-xs font-bold text-gray-500 uppercase tracking-widest">Generated</p>
-            {result.results.map((r: any, i: number) => (
+            {result.results.map((r, i) => (
               <div key={i} className="flex items-center gap-3 bg-white border border-gray-100 rounded-lg px-3 py-2.5 shadow-sm">
                 <span className="text-xs font-bold text-gray-400 w-6">{i + 1}</span>
                 <div className="flex-1 min-w-0">
                   <p className="text-sm font-medium text-gray-800 truncate">{r.subject}</p>
-                  <p className="text-xs text-gray-400">{r.filename}</p>
+                  <p className="text-xs text-gray-400">{r.filename || r.error || 'Generation failed'}</p>
                 </div>
-                <CheckCircle className="w-4 h-4 text-green-500 shrink-0" />
+                {r.filename ? <CheckCircle className="w-4 h-4 text-green-500 shrink-0" /> : <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />}
               </div>
             ))}
           </div>

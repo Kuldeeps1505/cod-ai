@@ -1,78 +1,154 @@
-import os
-import io
-import uuid
 import asyncio
-from typing import List
-from PIL import Image
-from huggingface_hub import InferenceClient
+import logging
+import os
+import threading
+import time
+import uuid
 
-def generate_image_flux(prompt: str) -> str:
-    """
-    Calls the FLUX.1-schnell model using Hugging Face Inference API.
-    Saves the image locally and returns the local path.
-    """
-    hf_token = os.getenv("HF_TOKEN")
-    if not hf_token:
-        # Mock behavior for testing when token is missing
-        print("HF_TOKEN missing. Using mock image generation.")
-        return generate_mock_image(prompt)
-        
-    client = InferenceClient(token=hf_token)
-    
+from huggingface_hub import InferenceClient
+from PIL import Image, ImageDraw
+
+from . import usage
+from .assets import working_directory
+from .circuit import Circuit
+from .errors import ApiError
+from .telemetry import CIRCUIT, PROVIDER_DURATION
+
+logger = logging.getLogger(__name__)
+_slots = threading.BoundedSemaphore(int(os.getenv("AI_PROVIDER_CONCURRENCY", "4")))
+
+
+_circuit = Circuit(int(os.getenv("AI_CIRCUIT_THRESHOLD", "5")), float(os.getenv("AI_CIRCUIT_COOLDOWN", "30")))
+
+
+def generate_image_flux(
+    prompt: str, *, width: int = 1024, height: int = 1024, seed: int | None = None
+) -> str:
+    if os.getenv("AI_IMAGE_MODE", "provider") == "mock" and os.getenv("CODAI_ENV", "development") in {
+        "development",
+        "test",
+    }:
+        started = time.monotonic()
+        result = generate_mock_image(prompt, width, height)
+        usage.record(
+            "image",
+            "mock",
+            "development",
+            {"width": width, "height": height, "seed": seed},
+            time.monotonic() - started,
+            "succeeded",
+        )
+        return result
+    token = os.getenv("HF_TOKEN")
+    if not token:
+        raise ApiError(503, "AI_PROVIDER_UNAVAILABLE", "The image generation provider is unavailable.")
+    if not _slots.acquire(blocking=False):
+        raise ApiError(
+            503,
+            "AI_PROVIDER_BUSY",
+            "Image generation is currently at capacity.",
+            retryable=True,
+            headers={"Retry-After": "5"},
+        )
     try:
-        # Call the FLUX.1-schnell model
+        if not _circuit.enter():
+            raise ApiError(
+                503,
+                "AI_CIRCUIT_OPEN",
+                "The image provider is temporarily unavailable.",
+                retryable=True,
+                headers={"Retry-After": "30"},
+            )
+        try:
+            result = _provider_image(prompt, width, height, seed, token)
+        except ApiError as exc:
+            _circuit.finish(failed=exc.retryable)
+            raise
+        except BaseException:
+            _circuit.finish(failed=True)
+            raise
+        else:
+            _circuit.finish(failed=False)
+            return result
+    finally:
+        CIRCUIT.set(_circuit.state())
+        _slots.release()
+
+
+def _provider_image(prompt: str, width: int, height: int, seed: int | None, token: str) -> str:
+    started = time.monotonic()
+    model = os.getenv("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
+    parameters = {"width": width, "height": height, "seed": seed, "prompt_version": 1}
+    try:
+        client = InferenceClient(
+            token=token,
+            provider=os.getenv("HF_IMAGE_PROVIDER", "auto"),  # type: ignore[arg-type]
+            timeout=float(os.getenv("AI_PROVIDER_TIMEOUT", "45")),
+        )
         image = client.text_to_image(
             prompt=prompt,
-            model="black-forest-labs/FLUX.1-schnell"
+            model=model,
+            width=width,
+            height=height,
+            seed=seed,
         )
-        
-        return save_image_locally(image)
-        
-    except Exception as e:
-        print(f"Error calling HF API: {e}")
-        # Fallback to mock for development resilience
-        return generate_mock_image(prompt)
+    except Exception as exc:
+        elapsed = time.monotonic() - started
+        PROVIDER_DURATION.labels("image", "error").observe(elapsed)
+        usage.record("image", "huggingface", model, parameters, elapsed, "error")
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        retryable = (
+            status in {408, 429}
+            or (status is not None and status >= 500)
+            or "timeout" in type(exc).__name__.lower()
+            or isinstance(exc, ConnectionError)
+        )
+        logger.warning("image_provider_failed type=%s status=%s", type(exc).__name__, status)
+        if status == 429:
+            raise ApiError(
+                503,
+                "AI_PROVIDER_RATE_LIMITED",
+                "The image provider is temporarily rate limited.",
+                retryable=True,
+                headers={"Retry-After": "15"},
+            ) from exc
+        raise ApiError(
+            503 if retryable else 502,
+            "AI_PROVIDER_UNAVAILABLE",
+            "The image generation provider could not generate the design.",
+            retryable=retryable,
+        ) from exc
+    elapsed = time.monotonic() - started
+    PROVIDER_DURATION.labels("image", "succeeded").observe(elapsed)
+    usage.record("image", "huggingface", model, parameters, elapsed, "succeeded")
+    return save_image_locally(image)
 
-async def generate_image_variations_async(prompt: str, count: int = 2) -> List[str]:
-    """
-    Generates multiple variations of an image concurrently by slightly altering the prompt or seed.
-    """
-    # Append invisible variations to the prompt to force the HF API cache to generate distinct images
-    prompts = [f"{prompt} (Variation {i})" for i in range(count)]
-    
-    # Run the synchronous generate_image_flux concurrently in threads
-    loop = asyncio.get_event_loop()
-    tasks = [loop.run_in_executor(None, generate_image_flux, p) for p in prompts]
-    
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-    
-    # Filter out exceptions in case one API call fails
-    valid_paths = [r for r in results if isinstance(r, str)]
-    
-    if not valid_paths:
-        # Fallback if all fail
-        return [generate_mock_image(prompt)]
-        
-    return valid_paths
+
+async def generate_image_variations_async(
+    prompt: str, count: int = 2, *, width: int = 1024, height: int = 1024
+) -> list[str]:
+    results = await asyncio.gather(
+        *[
+            asyncio.to_thread(generate_image_flux, prompt, width=width, height=height, seed=index + 1)
+            for index in range(count)
+        ],
+        return_exceptions=True,
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return [path for path in results if isinstance(path, str)]
+
 
 def save_image_locally(image: Image.Image) -> str:
-    """Saves PIL Image to the outputs directory and returns the path."""
-    output_dir = os.path.join(os.path.dirname(__file__), "..", "outputs")
-    os.makedirs(output_dir, exist_ok=True)
-    
-    filename = f"flux_gen_{uuid.uuid4().hex[:8]}.png"
-    filepath = os.path.join(output_dir, filename)
-    
-    image.save(filepath, format="PNG")
-    return filepath
+    path = working_directory() / f"{uuid.uuid4().hex}.png"
+    if max(image.size) > 4096 or min(image.size) < 1:
+        raise ApiError(502, "AI_PROVIDER_RESPONSE_INVALID", "The image provider returned invalid dimensions.")
+    image.save(path, format="PNG")
+    return str(path)
 
-def generate_mock_image(prompt: str) -> str:
-    """Generates a simple placeholder image for development without HF_TOKEN."""
-    from PIL import ImageDraw
-    
-    img = Image.new('RGB', (1024, 1024), color = (73, 109, 137))
-    d = ImageDraw.Draw(img)
-    # Basic text without custom font to avoid dependency issues in mock
-    d.text((50, 500), f"Mock Generation:\n{prompt[:50]}...", fill=(255, 255, 0))
-    
-    return save_image_locally(img)
+
+def generate_mock_image(prompt: str, width: int = 1024, height: int = 1024) -> str:
+    image = Image.new("RGB", (width, height), color=(73, 109, 137))
+    ImageDraw.Draw(image).text((24, 24), "Development image\n" + prompt[:72], fill="white")
+    return save_image_locally(image)

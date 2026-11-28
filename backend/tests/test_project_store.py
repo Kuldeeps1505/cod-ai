@@ -6,13 +6,12 @@ import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from PIL import Image
 
-from src import api_routes, project_store
-from src.design_review import DesignReview
 from migrate_sqlite_to_postgres import migrate
+from src import operations, project_store
+from src.database import migrate as migrate_schema
+from src.design_review import DesignReview
 
 
 def png_bytes(color="white"):
@@ -25,6 +24,7 @@ def png_bytes(color="white"):
 def set_test_storage(monkeypatch, tmp_path):
     monkeypatch.setenv("CODAI_PROJECT_DB", str(tmp_path / "projects.db"))
     monkeypatch.setenv("CODAI_UPLOAD_DIR", str(tmp_path / "uploads"))
+    migrate_schema()
 
 
 def test_project_store_persists_versions_and_requires_capability_token(monkeypatch, tmp_path):
@@ -63,11 +63,8 @@ def test_project_store_persists_versions_and_requires_capability_token(monkeypat
     assert all(not os.path.exists(asset[0]) for asset in assets if asset)
 
 
-def test_project_api_creates_updates_uploads_and_deletes(monkeypatch, tmp_path):
-    set_test_storage(monkeypatch, tmp_path)
-    app = FastAPI()
-    app.include_router(api_routes.router, prefix="/api")
-    client = TestClient(app)
+def test_project_api_creates_updates_uploads_and_deletes(monkeypatch, signed_in, browser):
+    client = signed_in
 
     created_response = client.post(
         "/api/projects",
@@ -75,11 +72,11 @@ def test_project_api_creates_updates_uploads_and_deletes(monkeypatch, tmp_path):
     )
     assert created_response.status_code == 200
     project = created_response.json()
-    token = project["access_token"]
-    headers = {"X-Project-Token": token}
+    assert "access_token" not in project
+    headers = {}
 
-    forbidden = client.get(f"/api/projects/{project['id']}", headers={"X-Project-Token": "invalid"})
-    assert forbidden.status_code == 404
+    forbidden = browser.get(f"/api/projects/{project['id']}")
+    assert forbidden.status_code == 401
 
     updated = client.put(
         f"/api/projects/{project['id']}",
@@ -116,18 +113,26 @@ def test_project_api_creates_updates_uploads_and_deletes(monkeypatch, tmp_path):
     assert fetched.status_code == 200
     assert fetched.headers["content-type"] == "image/png"
 
-    review = DesignReview.model_validate({
-        "summary": "A wordmark concept.",
-        "current_state": "An early draft.",
-        "visual_observations": ["The brand name is visible."],
-        "requirement_checks": [],
-        "feedback": [{"priority": "low", "suggestion": "Test at small sizes.", "reason": "Small-size legibility is unknown."}],
-        "supplied_views": ["single logo lockup"],
-        "constraints_provided": ["Two colors"],
-        "unknowns": [],
-        "limitations": [],
-    })
-    monkeypatch.setattr(api_routes, "review_design_image", lambda *args: review)
+    review = DesignReview.model_validate(
+        {
+            "summary": "A wordmark concept.",
+            "current_state": "An early draft.",
+            "visual_observations": ["The brand name is visible."],
+            "requirement_checks": [],
+            "feedback": [
+                {
+                    "priority": "low",
+                    "suggestion": "Test at small sizes.",
+                    "reason": "Small-size legibility is unknown.",
+                }
+            ],
+            "supplied_views": ["single logo lockup"],
+            "constraints_provided": ["Two colors"],
+            "unknowns": [],
+            "limitations": [],
+        }
+    )
+    monkeypatch.setattr(operations, "review_design_image", lambda *args: review)
     reviewed = client.post(
         f"/api/projects/{project['id']}/versions/{version['id']}/review",
         headers=headers,
@@ -184,17 +189,20 @@ def test_project_api_creates_updates_uploads_and_deletes(monkeypatch, tmp_path):
     )
     assert revoked.status_code == 200
     assert client.get(f"/api/reviews/{share_token}").status_code == 404
-    assert client.post(
-        f"/api/reviews/{share_token}/feedback",
-        json={
-            "reviewer_name": "",
-            "clarity": 3,
-            "usability": 3,
-            "requirement_fit": 3,
-            "visual_appeal": 3,
-            "comment": "",
-        },
-    ).status_code == 404
+    assert (
+        client.post(
+            f"/api/reviews/{share_token}/feedback",
+            json={
+                "reviewer_name": "",
+                "clarity": 3,
+                "usability": 3,
+                "requirement_fit": 3,
+                "visual_appeal": 3,
+                "comment": "",
+            },
+        ).status_code
+        == 404
+    )
 
     refreshed = client.get(f"/api/projects/{project['id']}", headers=headers).json()
     assert refreshed["versions"][0]["review"]["summary"] == "A wordmark concept."
@@ -212,9 +220,7 @@ def test_review_link_rate_limit(monkeypatch, tmp_path):
         project["id"], project["access_token"], png_bytes(), "plan.png", "Draft", ""
     )
     assert version is not None
-    link = project_store.create_review_link(
-        project["id"], version["id"], project["access_token"]
-    )
+    link = project_store.create_review_link(project["id"], version["id"], project["access_token"])
     assert link is not None
     feedback = {
         "reviewer_name": "",
@@ -237,6 +243,7 @@ def test_sqlite_migration_preserves_projects_versions_links_and_uploads(monkeypa
     destination_uploads = tmp_path / "postgres-uploads"
     monkeypatch.setenv("CODAI_PROJECT_DB", str(source_db))
     monkeypatch.setenv("CODAI_UPLOAD_DIR", str(source_uploads))
+    migrate_schema()
     project = project_store.create_project("Legacy plan", "house_layout", {"requirements": ["2 rooms"]})
     version = project_store.add_version(
         project["id"], project["access_token"], png_bytes(), "legacy.png", "Old plan", "Original"
@@ -258,3 +265,36 @@ def test_sqlite_migration_preserves_projects_versions_links_and_uploads(monkeypa
     assert migrated["versions"][0]["active_review_link"]["id"] == link["id"]
     asset = project_store.get_version_asset(project["id"], version["id"], project["access_token"])
     assert asset is not None and os.path.isfile(asset[0])
+
+
+def test_legacy_importer_refuses_account_owned_database(monkeypatch, tmp_path):
+    from src.identity import register
+
+    set_test_storage(monkeypatch, tmp_path)
+    register("legacy-guard@example.com", "temporary test password", "Guard")
+    source = tmp_path / "projects.db"
+    destination = tmp_path / "untouched.db"
+    monkeypatch.setenv("CODAI_PROJECT_DB", str(destination))
+    with pytest.raises(RuntimeError, match="account-owned"):
+        migrate(source, tmp_path / "uploads", copy_uploads=False)
+    assert not destination.exists()
+
+
+def test_legacy_importer_preserves_existing_version_file(monkeypatch, tmp_path):
+    set_test_storage(monkeypatch, tmp_path)
+    source = tmp_path / "projects.db"
+    project = project_store.create_project("Legacy version", "general", {})
+    version = project_store.add_version(
+        project["id"], project["access_token"], png_bytes(), "design.png", "", ""
+    )
+    path = project_store.get_version_asset(project["id"], version["id"], project["access_token"])[0]
+    destination = tmp_path / "recovery-uploads"
+    destination.mkdir()
+    conflict = destination / os.path.basename(path)
+    conflict.write_bytes(b"existing bytes")
+    monkeypatch.setenv("CODAI_PROJECT_DB", str(tmp_path / "destination.db"))
+    monkeypatch.setenv("CODAI_UPLOAD_DIR", str(destination))
+    with pytest.raises(RuntimeError, match="different file"):
+        migrate(source, tmp_path / "uploads", copy_uploads=True)
+    assert conflict.read_bytes() == b"existing bytes"
+    assert project_store.get_project(project["id"], project["access_token"]) is None

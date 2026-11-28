@@ -1,92 +1,64 @@
-"""
-Iterative Refinement Loop Agent
---------------------------------
-Automatically generates an image, "self-critiques" the prompt using the LLM,
-then re-generates with an improved prompt up to max_iterations times.
-The final (best) result is returned.
-"""
 import os
-import json
-from huggingface_hub import InferenceClient
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from .design_review import evaluate_design_image, vision_error
 from .flux_client import generate_image_flux
 
-_CRITIC_SYSTEM_PROMPT = """You are a creative director reviewing a text-to-image prompt.
-
-Your job is to read the current prompt and suggest ONE targeted improvement to make the final generated image better.
-
-Rules:
-- Focus on SPECIFICITY: add more precise visual details (lighting, camera angle, textures)
-- Keep the core concept identical - only enhance the description
-- Respond ONLY with the improved prompt, nothing else
-- Do NOT add or change the subject of the image
-- Keep the improved prompt under 300 words
-"""
-
-def critique_and_improve_prompt(prompt: str, hf_token: str) -> str:
-    """Uses an LLM to self-critique and return an improved prompt."""
-    try:
-        client = InferenceClient(token=hf_token)
-        response = client.chat_completion(
-            model="Qwen/Qwen2.5-72B-Instruct",
-            messages=[
-                {"role": "system", "content": _CRITIC_SYSTEM_PROMPT},
-                {"role": "user", "content": f"Current prompt:\n\n{prompt}\n\nImprove it:"},
-            ],
-            max_tokens=350,
-            temperature=0.6,
-        )
-        improved = response.choices[0].message.content.strip()
-        return improved if improved else prompt
-    except Exception as e:
-        print(f"[RefinementAgent] Critique LLM call failed: {e}. Using original prompt.")
-        return prompt
+WEIGHTS = {
+    "adherence": 3,
+    "brand": 2,
+    "hierarchy": 2,
+    "composition": 2,
+    "color": 1,
+    "readability": 2,
+    "typography": 1,
+    "platform_fit": 1,
+    "accessibility": 1,
+}
 
 
-def run_refinement_loop(initial_prompt: str, max_iterations: int = 3) -> dict:
-    """
-    Runs the iterative refinement loop.
-    Returns a dict with all iteration results and the best final image path.
-    
-    Structure:
-    {
-      "iterations": [
-        {"round": 1, "prompt": "...", "image_path": "..."},
-        {"round": 2, "prompt": "...", "image_path": "..."},
-        ...
-      ],
-      "best_image_path": "...",  # always the last iteration
-      "all_prompts": ["...", "...", "..."]
-    }
-    """
-    hf_token = os.getenv("HF_TOKEN")
-    
+def run_refinement_loop(
+    initial_prompt: str, max_iterations: int = 3, report: Callable[[dict], None] = lambda _: None
+) -> dict:
     iterations = []
-    current_prompt = initial_prompt
-    
-    for i in range(max_iterations):
-        round_num = i + 1
-        print(f"[RefinementAgent] Round {round_num}/{max_iterations}: Generating image...")
-        
-        image_path = generate_image_flux(current_prompt)
-        iterations.append({
-            "round": round_num,
-            "prompt": current_prompt,
-            "image_path": image_path,
-        })
-        
-        # If we have more rounds, improve the prompt for the next one
-        if hf_token and i < max_iterations - 1:
-            print(f"[RefinementAgent] Round {round_num}: Critiquing prompt...")
-            current_prompt = critique_and_improve_prompt(current_prompt, hf_token)
-        elif not hf_token:
-            # Without token, just append iteration marker to vary the output
-            current_prompt = f"{initial_prompt} -- refined iteration {round_num + 1}, detailed"
-
-    best = iterations[-1]["image_path"]
-    all_prompts = [it["prompt"] for it in iterations]
-    
+    prompt = initial_prompt
+    deadline = time.monotonic() + int(os.getenv("REFINEMENT_BUDGET_SECONDS", "220"))
+    threshold = float(os.getenv("REFINEMENT_QUALITY_THRESHOLD", "4.5"))
+    for index in range(max_iterations):
+        seed = index + 1
+        path = generate_image_flux(prompt, seed=seed)
+        try:
+            evaluation = evaluate_design_image(Path(path).read_bytes(), initial_prompt)
+        except Exception as exc:
+            raise vision_error(exc) from exc
+        criteria = evaluation.criteria.model_dump()
+        score = sum(criteria[key] * weight for key, weight in WEIGHTS.items()) / sum(WEIGHTS.values())
+        iterations.append(
+            {
+                "round": seed,
+                "seed": seed,
+                "prompt": prompt,
+                "image_path": path,
+                "score": round(score, 3),
+                "criteria": criteria,
+                "feedback": evaluation.improvements,
+            }
+        )
+        report(
+            {
+                "completed": seed,
+                "total": max_iterations,
+                "best_score": max(item["score"] for item in iterations),
+            }
+        )
+        if score >= threshold or time.monotonic() >= deadline:
+            break
+        prompt = f"{initial_prompt}\nPreserve the original requirements. Improve: {evaluation.improvements}"
+    best = max(iterations, key=lambda item: item["score"])
     return {
         "iterations": iterations,
-        "best_image_path": best,
-        "all_prompts": all_prompts,
+        "best_image_path": best["image_path"],
+        "all_prompts": [item["prompt"] for item in iterations],
     }

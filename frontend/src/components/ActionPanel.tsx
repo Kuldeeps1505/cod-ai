@@ -1,7 +1,7 @@
 'use client';
 import { useState, useEffect } from 'react';
 import { Download, Type, LayoutGrid, Loader2, CheckCircle, CloudUpload, ExternalLink, Sparkles, Scissors } from 'lucide-react';
-import { createPlatformPack, addTextOverlay, getDriveStatus, getDriveAuthUrl, uploadToDrive, generateCampaignPack, removeBackground } from '@/lib/api';
+import { assetUrl, disconnectDrive, errorMessage, createPlatformPack, addTextOverlay, getDriveStatus, getDriveAuthUrl, uploadToDrive, generateCampaignPack, removeBackground } from '@/lib/api';
 
 interface ActionPanelProps {
   imagePath: string;
@@ -36,7 +36,7 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
   // Drive state
   const [driveAuthorized, setDriveAuthorized] = useState<boolean | null>(null);
   const [driveLoading, setDriveLoading] = useState(false);
-  const [driveResult, setDriveResult] = useState<{ file_name: string; web_view_link: string } | null>(null);
+  const [driveResult, setDriveResult] = useState<{ file_id: string; web_view_link: string | null } | null>(null);
 
   // Check Drive status when Drive tab is opened
   useEffect(() => {
@@ -52,11 +52,10 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
     try {
       const res = await generateCampaignPack(imagePath, heading || "Coming Soon", subheading || "Stay Tuned");
       if (res.success) {
-        setResultZip(`http://localhost:8000/outputs/${res.campaign_zip_url}`);
+        setResultZip(assetUrl(res.campaign_zip_url, true));
       }
     } catch (err) {
-      console.error(err);
-      alert('Failed to run Campaign Agent.');
+      alert(errorMessage(err, 'Failed to run Campaign Agent.'));
     } finally {
       setIsLoading(false);
     }
@@ -67,11 +66,10 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
     try {
       const res = await removeBackground(imagePath);
       if (res.success) {
-        setBgRemovedUrl(`http://localhost:8000/outputs/${res.new_image_path}`);
+        setBgRemovedUrl(assetUrl(res.new_image_path));
       }
     } catch (err) {
-      console.error(err);
-      alert('Failed to remove background.');
+      alert(errorMessage(err, 'Failed to remove background.'));
     } finally {
       setIsLoading(false);
     }
@@ -80,18 +78,19 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
   const handleConnectDrive = async () => {
     try {
       const { auth_url } = await getDriveAuthUrl();
-      // Open the Google OAuth consent page in a new tab
-      window.open(auth_url, '_blank');
-      // Poll for auth status every 3 seconds (user completes auth in the new tab)
-      const interval = setInterval(async () => {
-        const { authorized } = await getDriveStatus();
-        if (authorized) {
-          setDriveAuthorized(true);
-          clearInterval(interval);
-        }
-      }, 3000);
-    } catch (err: any) {
-      alert(err?.response?.data?.detail || 'Could not get Drive auth URL. Check GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in your .env file.');
+      window.location.assign(auth_url);
+    } catch (err) {
+      alert(errorMessage(err, 'Could not connect Google Drive.'));
+    }
+  };
+
+  const handleDisconnectDrive = async () => {
+    try {
+      await disconnectDrive();
+      setDriveResult(null);
+      setDriveAuthorized(false);
+    } catch (err) {
+      alert(errorMessage(err, 'Could not disconnect Google Drive.'));
     }
   };
 
@@ -101,8 +100,8 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
     try {
       const res = await uploadToDrive(imagePath);
       if (res.success) setDriveResult(res);
-    } catch (err: any) {
-      alert(err?.response?.data?.detail || 'Upload failed.');
+    } catch (err) {
+      alert(errorMessage(err, 'Upload failed.'));
     } finally {
       setDriveLoading(false);
     }
@@ -120,10 +119,9 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
     setResultZip(null);
     try {
       const res = await createPlatformPack(imagePath, selectedPresets);
-      if (res.success) setResultZip(`http://localhost:8000/outputs/${res.zip_path}`);
+      if (res.success) setResultZip(assetUrl(res.zip_path, true));
     } catch (err) {
-      console.error(err);
-      alert('Failed to create pack. Check if the backend is running.');
+      alert(errorMessage(err, 'Failed to create pack. Check if the backend is running.'));
     } finally {
       setIsLoading(false);
     }
@@ -135,10 +133,9 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
     setResultImage(null);
     try {
       const res = await addTextOverlay(imagePath, heading, subheading || undefined, position, fontSize, textColor, addBackplate);
-      if (res.success) setResultImage(`http://localhost:8000/outputs/${res.new_image_path}`);
+      if (res.success) setResultImage(assetUrl(res.new_image_path));
     } catch (err) {
-      console.error(err);
-      alert('Failed to add text. Check if the backend is running.');
+      alert(errorMessage(err, 'Failed to add text. Check if the backend is running.'));
     } finally {
       setIsLoading(false);
     }
@@ -387,9 +384,9 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
 
               {driveResult ? (
                 <div className="bg-green-50 border border-green-200 rounded-xl p-4 space-y-2">
-                  <p className="text-sm text-green-800 font-semibold">✓ Uploaded: {driveResult.file_name}</p>
+                  <p className="text-sm text-green-800 font-semibold">✓ Uploaded: {driveResult.file_id}</p>
                   <a
-                    href={driveResult.web_view_link}
+                    href={driveResult.web_view_link || undefined}
                     target="_blank"
                     rel="noreferrer"
                     className="flex items-center gap-1 text-sm text-indigo-600 font-semibold hover:underline"
@@ -407,6 +404,9 @@ export default function ActionPanel({ imagePath }: ActionPanelProps) {
                   {driveLoading ? 'Uploading…' : 'Upload to Google Drive'}
                 </button>
               )}
+              <button type="button" onClick={handleDisconnectDrive} className="text-sm text-indigo-700 underline">
+                Disconnect Google Drive
+              </button>
             </div>
           )}
         </div>

@@ -1,17 +1,14 @@
 import json
 import os
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from PIL import Image
 
-from src import api_routes
+from src import operations
 from src.design_review import DesignReview, review_design_image
 
 
@@ -39,7 +36,7 @@ def test_review_design_image_sends_image_and_validates_model_output(monkeypatch)
     payload = review_payload()
 
     class FakeClient:
-        def __init__(self, token):
+        def __init__(self, token, timeout):
             assert token == "test-token"
 
         def chat_completion(self, **kwargs):
@@ -68,12 +65,10 @@ def test_review_design_image_requires_provider_configuration(monkeypatch):
         review_design_image(b"image-bytes", "image/png", "general", "")
 
 
-def test_upload_review_persists_valid_image_and_returns_review(monkeypatch):
-    app = FastAPI()
-    app.include_router(api_routes.router, prefix="/api")
-    client = TestClient(app)
+def test_upload_review_persists_valid_image_and_returns_review(monkeypatch, signed_in):
+    client = signed_in
     review = DesignReview.model_validate(review_payload())
-    monkeypatch.setattr(api_routes, "review_design_image", lambda *args: review)
+    monkeypatch.setattr(operations, "review_design_image", lambda *args: review)
 
     image = Image.new("RGB", (8, 8), color="white")
     from io import BytesIO
@@ -92,15 +87,13 @@ def test_upload_review_persists_valid_image_and_returns_review(monkeypatch):
     assert result["review"]["summary"] == review.summary
     assert len(result["design_id"]) == 32
 
-    upload_path = Path(api_routes.__file__).parent.parent / "uploads" / f"{result['design_id']}.png"
-    assert upload_path.is_file()
-    upload_path.unlink()
+    stored = client.get(f"/api/assets/{result['design_id']}")
+    assert stored.status_code == 200
+    assert stored.content == image_buffer.getvalue()
 
 
-def test_upload_review_rejects_non_image_data():
-    app = FastAPI()
-    app.include_router(api_routes.router, prefix="/api")
-    client = TestClient(app)
+def test_upload_review_rejects_non_image_data(signed_in):
+    client = signed_in
 
     response = client.post(
         "/api/design/review",

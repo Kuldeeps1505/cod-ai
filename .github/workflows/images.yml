@@ -1,0 +1,56 @@
+name: Container images
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and smoke test Compose
+        run: |
+          python3 scripts/dev_env.py
+          docker compose up -d --build --wait
+          curl --fail --retry 6 --retry-connrefused http://localhost:8000/health/ready
+          curl --fail --retry 6 --retry-connrefused http://localhost:3000
+      - name: Tag images
+        id: image
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          sha="$GITHUB_SHA"
+          frontend_id="$(docker compose images -q frontend)"
+          docker tag codai-backend:local "$repo/backend:$sha"
+          docker tag "$frontend_id" "$repo/frontend:$sha"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+      - name: Scan backend
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ steps.image.outputs.repo }}/backend:${{ github.sha }}
+          exit-code: "1"
+          severity: "CRITICAL,HIGH"
+          ignore-unfixed: true
+      - name: Scan frontend
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ steps.image.outputs.repo }}/frontend:${{ github.sha }}
+          exit-code: "1"
+          severity: "CRITICAL,HIGH"
+          ignore-unfixed: true
+      - name: Publish approved images
+        if: vars.PUBLISH_IMAGES == 'true' && github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REPOSITORY: ${{ steps.image.outputs.repo }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE_REPOSITORY/backend:$GITHUB_SHA"
+          docker push "$IMAGE_REPOSITORY/frontend:$GITHUB_SHA"
+      - if: always()
+        run: docker compose down

@@ -1,0 +1,150 @@
+name: cod-ai
+
+x-runtime: &runtime
+  image: codai-backend:local
+  build: ./backend
+  env_file: .env
+  environment: &runtime-env
+    DATABASE_URL: postgresql://codai:${POSTGRES_PASSWORD:?Run python3 scripts/dev_env.py}@postgres:5432/codai
+    REDIS_URL: redis://redis:6379/0
+    ASSET_S3_ENDPOINT: http://minio:9000
+    ASSET_S3_BUCKET: codai-assets
+    CODAI_UPLOAD_DIR: /app/uploads
+    JOB_EXECUTION: worker
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_USER: codai
+      POSTGRES_DB: codai
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run python3 scripts/dev_env.py}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U codai -d codai"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  minio:
+    image: codai-minio:local
+    build: ./ops/minio
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: ${AWS_ACCESS_KEY_ID:?Run python3 scripts/dev_env.py}
+      MINIO_BROWSER: "off"
+      MINIO_ROOT_PASSWORD: ${AWS_SECRET_ACCESS_KEY:?Run python3 scripts/dev_env.py}
+    volumes:
+      - minio-data:/data
+    restart: unless-stopped
+
+  bootstrap:
+    <<: *runtime
+    command: ["python", "bootstrap.py"]
+    restart: "no"
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+
+  backend:
+    <<: *runtime
+    ports: ["127.0.0.1:8000:8000"]
+    volumes:
+      - legacy-uploads:/app/uploads
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *runtime
+    environment:
+      <<: *runtime-env
+      CODAI_SERVICE: codai-worker
+    command: ["celery", "-A", "src.worker:app", "worker", "-Q", "generation,review,image_processing,batch,exports", "--concurrency=3", "--loglevel=INFO"]
+    healthcheck:
+      disable: true
+    stop_grace_period: 11m
+    volumes:
+      - legacy-uploads:/app/uploads
+      - model-data:/models
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+
+  scheduler:
+    <<: *runtime
+    environment:
+      <<: *runtime-env
+      CODAI_SERVICE: codai-scheduler
+    command: ["celery", "-A", "src.worker:app", "worker", "-Q", "maintenance", "--beat", "--schedule=/tmp/codai-beat", "--concurrency=1", "--loglevel=INFO"]
+    healthcheck:
+      disable: true
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        API_UPSTREAM: http://backend:8000
+    ports: ["127.0.0.1:3000:3000"]
+    restart: unless-stopped
+    depends_on:
+      - backend
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: ["observability"]
+    volumes:
+      - ./ops/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports: ["127.0.0.1:9090:9090"]
+
+  grafana:
+    image: grafana/grafana:12.3.5
+    profiles: ["observability"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./ops/observability/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./ops/observability/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["127.0.0.1:3001:3000"]
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.139.0
+    profiles: ["observability"]
+    volumes:
+      - ./ops/observability/otel.yml:/etc/otelcol-contrib/config.yaml:ro
+
+volumes:
+  postgres-data:
+  redis-data:
+  minio-data:
+  legacy-uploads:
+  model-data:
+  prometheus-data:
+  grafana-data:

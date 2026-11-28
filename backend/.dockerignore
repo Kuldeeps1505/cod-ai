@@ -1,0 +1,10 @@
+.env*
+__pycache__
+**/__pycache__
+data
+outputs
+uploads
+tests
+.pytest_cache
+.mypy_cache
+.ruff_cache

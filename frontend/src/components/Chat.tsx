@@ -4,6 +4,14 @@ import { useState, useRef, useEffect } from 'react';
 import axios from 'axios';
 import { Send, Sparkles, LayoutDashboard, Upload } from 'lucide-react';
 import {
+  assetUrl,
+  errorMessage,
+  listBrandKits,
+  regenerateVersion,
+  restoreVersion,
+  saveAssetVersion,
+  type BrandKit,
+  claimProject,
   createReviewLink,
   createDesignProject,
   decideRevisionItem,
@@ -12,8 +20,10 @@ import {
   DesignCategory,
   DesignProject,
   DesignReview,
+  getConversation,
   getDesignProject,
   getProjectVersionImage,
+  listProjects,
   ProjectAccess,
   RevisionItem,
   reviewProjectVersion,
@@ -23,37 +33,27 @@ import {
   updateDesignProject,
   uploadProjectVersion,
 } from '@/lib/api';
-import ActionPanel from './ActionPanel';
+import ChatMessage, { type Message } from './ChatMessage';
 import AgentsPanel from './AgentsPanel';
+import VersionCollaboration from './VersionCollaboration';
 
-interface Message {
-  id: string;
-  role: 'user' | 'assistant';
-  text: string;
-  imageUrl?: string;
-  imageUrls?: string[];
-  selectedImageIndex?: number;
-  designReview?: DesignReview;
-  designId?: string;
-}
+const welcomeMessage: Message = {
+  id: 'welcome', role: 'assistant',
+  text: 'What would you like to design today?',
+};
 
 export default function Chat() {
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      text: 'Hi! I am CoD AI, your conversational design assistant. What would you like to design today?',
-    }
-  ]);
+  const [messages, setMessages] = useState<Message[]>([welcomeMessage]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [sessionId] = useState(() => crypto.randomUUID());
+
   const [brief, setBrief] = useState<DesignBrief | null>(null);
   const [agentsPanelOpen, setAgentsPanelOpen] = useState(false);
   const [selectedDesignFile, setSelectedDesignFile] = useState<File | null>(null);
   const [reviewCategory, setReviewCategory] = useState<DesignCategory>('general');
   const [reviewError, setReviewError] = useState('');
   const [projectAccess, setProjectAccess] = useState<ProjectAccess[]>([]);
+  const [legacyProjects, setLegacyProjects] = useState<(ProjectAccess & { access_token: string })[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState('');
   const [activeProject, setActiveProject] = useState<DesignProject | null>(null);
   const [projectTitle, setProjectTitle] = useState('');
@@ -71,6 +71,10 @@ export default function Chat() {
   const [versionLabel, setVersionLabel] = useState('');
   const [versionNotes, setVersionNotes] = useState('');
   const [versionImageUrls, setVersionImageUrls] = useState<Record<string, string>>({});
+  const [brandKits, setBrandKits] = useState<BrandKit[]>([]);
+  const [brandKitId, setBrandKitId] = useState('');
+  const [collaborationVersion, setCollaborationVersion] = useState('');
+  const [candidate, setCandidate] = useState<{ project: string; version: string; asset: string }>();
   const [compareVersionId, setCompareVersionId] = useState('');
   const [revisionItems, setRevisionItems] = useState<RevisionItem[]>([]);
   const [revisionDrafts, setRevisionDrafts] = useState<Record<string, string>>({});
@@ -79,40 +83,67 @@ export default function Chat() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const designUploadInputRef = useRef<HTMLInputElement>(null);
   const currentProject = activeProject?.id === selectedProjectId ? activeProject : null;
+  const sessionId = selectedProjectId || 'studio';
 
   useEffect(() => {
-    void Promise.resolve().then(() => {
-      try {
-        const stored = localStorage.getItem('codai-project-access-v1');
-        if (!stored) return;
-        const parsed: unknown = JSON.parse(stored);
-        if (!Array.isArray(parsed) || !parsed.every((item) =>
-          item && typeof item.id === 'string' &&
-          typeof item.title === 'string' &&
-          typeof item.access_token === 'string'
-        )) {
-          throw new Error('Saved project access data has an invalid format.');
-        }
-        const projects = parsed as ProjectAccess[];
-        setProjectAccess(projects);
-        if (projects.length) setSelectedProjectId(projects[0].id);
-      } catch (error) {
-        console.error('Unable to read saved project access:', error);
-        setProjectError('Saved projects could not be loaded from this browser.');
+    let cancelled = false;
+    listBrandKits().then((kits) => { if (!cancelled) setBrandKits(kits); }).catch(() => {});
+    listProjects().then((projects) => {
+      if (cancelled) return;
+      setProjectAccess(projects);
+      const requested = new URLSearchParams(window.location.search).get('project');
+      setSelectedProjectId(projects.find((project) => project.id === requested)?.id || projects[0]?.id || '');
+      const stored = localStorage.getItem('codai-project-access-v1');
+      const saved: unknown = stored ? JSON.parse(stored) : [];
+      if (Array.isArray(saved)) {
+        setLegacyProjects(saved.filter((item) => item && typeof item.id === 'string'
+          && typeof item.title === 'string' && typeof item.access_token === 'string'));
       }
+    }).catch((error: unknown) => {
+      if (!cancelled) setProjectError(error instanceof Error ? error.message : 'Projects could not be loaded.');
     });
+    return () => { cancelled = true; };
   }, []);
 
   useEffect(() => {
+    let active = true;
+    getConversation(sessionId).then((conversation) => {
+      if (!active) return;
+      setBrief(conversation.messages.length ? conversation.brief : null);
+      setMessages(conversation.messages.length ? conversation.messages.flatMap((item) => [
+        { id: `user-${item.revision}`, role: 'user' as const, text: item.user_message },
+        { id: `assistant-${item.revision}`, role: 'assistant' as const, text: item.reply },
+      ]) : [welcomeMessage]);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [sessionId]);
+
+  const handleClaimProject = async (project: ProjectAccess & { access_token: string }) => {
+    setIsProjectBusy(true);
+    setProjectError('');
+    try {
+      await claimProject(project.id, project.access_token);
+      setProjectAccess(await listProjects());
+      const remaining = legacyProjects.filter((legacy) => legacy.id !== project.id);
+      setLegacyProjects(remaining);
+      localStorage.setItem('codai-project-access-v1', JSON.stringify(remaining));
+      setSelectedProjectId(project.id);
+    } catch (error) {
+      setProjectError(error instanceof Error ? error.message : 'The project could not be claimed.');
+    } finally {
+      setIsProjectBusy(false);
+    }
+  };
+
+  useEffect(() => {
     if (!selectedProjectId) return;
-    const access = projectAccess.find((project) => project.id === selectedProjectId);
-    if (!access) return;
 
     let cancelled = false;
-    getDesignProject(access.id, access.access_token).then((project) => {
+    getDesignProject(selectedProjectId).then((project) => {
       if (cancelled) return;
       setActiveProject(project);
       setProjectTitleDraft(project.title);
+      setBrandKitId(project.brand_kit_id || '');
       setReviewCategory(project.category);
       setProjectRequirements(project.brief.requirements.join('\n'));
       setProjectConstraints(project.brief.constraints.join('\n'));
@@ -140,9 +171,7 @@ export default function Chat() {
     const loadVersionImages = async () => {
       try {
         const entries = await Promise.all(activeProject.versions.map(async (version) => {
-          const access = projectAccess.find((project) => project.id === activeProject.id);
-          if (!access) throw new Error('Project access token is unavailable.');
-          const blob = await getProjectVersionImage(activeProject.id, version.id, access.access_token);
+          const blob = await getProjectVersionImage(activeProject.id, version.id);
           const url = URL.createObjectURL(blob);
           createdUrls.push(url);
           return [version.id, url] as const;
@@ -185,8 +214,8 @@ export default function Chat() {
     setIsLoading(true);
 
     try {
-      const response = await sendChatMessage(sessionId, userMessage.text);
-      
+      const response = await sendChatMessage(sessionId, userMessage.text, currentProject?.id);
+
       const assistantMessage: Message = {
         id: crypto.randomUUID(),
         role: 'assistant',
@@ -205,7 +234,7 @@ export default function Chat() {
         {
           id: crypto.randomUUID(),
           role: 'assistant',
-          text: 'Sorry, I encountered an error. Is the FastAPI backend running?',
+          text: errorMessage(error, 'The generation request failed.'),
         },
       ]);
     } finally {
@@ -227,8 +256,7 @@ export default function Chat() {
 
     setIsLoading(true);
     setReviewError('');
-    const access = projectAccess.find((project) => project.id === selectedProjectId);
-    if (!activeProject || activeProject.id !== selectedProjectId || !access) {
+    if (!activeProject || activeProject.id !== selectedProjectId) {
       setReviewError('Create or select a project before uploading a version.');
       setIsLoading(false);
       return;
@@ -236,7 +264,6 @@ export default function Chat() {
     try {
       const version = await uploadProjectVersion(
         activeProject.id,
-        access.access_token,
         selectedDesignFile,
         versionLabel.trim() || selectedDesignFile.name,
         versionNotes
@@ -245,7 +272,7 @@ export default function Chat() {
       let review: DesignReview | undefined;
       let reviewFailure = '';
       try {
-        review = await reviewProjectVersion(activeProject.id, version.id, access.access_token);
+        review = await reviewProjectVersion(activeProject.id, version.id);
       } catch (error) {
         reviewFailure = axios.isAxiosError<{ detail?: string }>(error)
           ? error.response?.data?.detail || error.message
@@ -270,7 +297,7 @@ export default function Chat() {
       setVersionNotes('');
       setReviewError('');
       setCompareVersionId(activeProject.versions[0]?.id || '');
-      const refreshedProject = await getDesignProject(activeProject.id, access.access_token);
+      const refreshedProject = await getDesignProject(activeProject.id);
       setActiveProject(refreshedProject);
     } catch (error) {
       const message = axios.isAxiosError<{ detail?: string }>(error)
@@ -291,15 +318,7 @@ export default function Chat() {
     setProjectError('');
     try {
       const created = await createDesignProject(projectTitle.trim(), newProjectCategory);
-      if (!created.access_token) throw new Error('Project was created without an access token.');
-      const access: ProjectAccess = {
-        id: created.id,
-        title: created.title,
-        access_token: created.access_token,
-      };
-      const updated = [...projectAccess, access];
-      setProjectAccess(updated);
-      localStorage.setItem('codai-project-access-v1', JSON.stringify(updated));
+      setProjectAccess((previous) => [...previous, { id: created.id, title: created.title }]);
       setSelectedProjectId(created.id);
       setProjectTitle('');
     } catch (error) {
@@ -314,14 +333,14 @@ export default function Chat() {
 
   const handleSaveProjectBrief = async (event: React.FormEvent) => {
     event.preventDefault();
-    const access = projectAccess.find((project) => project.id === activeProject?.id);
-    if (!activeProject || activeProject.id !== selectedProjectId || !access || isProjectBusy) return;
+    if (!activeProject || activeProject.id !== selectedProjectId || isProjectBusy) return;
     setIsProjectBusy(true);
     setProjectError('');
     try {
       await updateDesignProject({
         id: activeProject.id,
         title: projectTitleDraft.trim(),
+        brand_kit_id: brandKitId || null,
         category: reviewCategory,
         brief: {
           ...activeProject.brief,
@@ -333,14 +352,13 @@ export default function Chat() {
           unknowns: splitBriefItems(projectUnknowns),
           style_direction: projectStyle,
         },
-      }, access.access_token);
-      const refreshed = await getDesignProject(activeProject.id, access.access_token);
+      });
+      const refreshed = await getDesignProject(activeProject.id);
       setActiveProject(refreshed);
       const updatedAccess = projectAccess.map((project) =>
         project.id === refreshed.id ? { ...project, title: refreshed.title } : project
       );
       setProjectAccess(updatedAccess);
-      localStorage.setItem('codai-project-access-v1', JSON.stringify(updatedAccess));
     } catch (error) {
       const message = axios.isAxiosError<{ detail?: string }>(error)
         ? error.response?.data?.detail || error.message
@@ -352,15 +370,13 @@ export default function Chat() {
   };
 
   const handleDeleteProject = async () => {
-    const access = projectAccess.find((project) => project.id === activeProject?.id);
-    if (!activeProject || activeProject.id !== selectedProjectId || !access || isProjectBusy || !window.confirm('Delete this project, its versions, and stored image files? This cannot be undone.')) return;
+    if (!activeProject || activeProject.id !== selectedProjectId || isProjectBusy || !window.confirm('Delete this project, its versions, and stored image files? This cannot be undone.')) return;
     setIsProjectBusy(true);
     setProjectError('');
     try {
-      await deleteDesignProject(activeProject.id, access.access_token);
+      await deleteDesignProject(activeProject.id);
       const remaining = projectAccess.filter((project) => project.id !== activeProject.id);
       setProjectAccess(remaining);
-      localStorage.setItem('codai-project-access-v1', JSON.stringify(remaining));
       setSelectedProjectId(remaining[0]?.id || '');
       setActiveProject(null);
       setMessages((previous) => previous.filter((message) => message.designId === undefined));
@@ -375,12 +391,11 @@ export default function Chat() {
   };
 
   const handleCreateShareLink = async (versionId: string) => {
-    const access = projectAccess.find((project) => project.id === currentProject?.id);
-    if (!currentProject || !access || shareBusyVersionId) return;
+    if (!currentProject || shareBusyVersionId) return;
     setShareBusyVersionId(versionId);
     setProjectError('');
     try {
-      const link = await createReviewLink(currentProject.id, versionId, access.access_token);
+      const link = await createReviewLink(currentProject.id, versionId);
       const url = `${window.location.origin}${link.url_path}`;
       setReviewLinkUrls((previous) => ({ ...previous, [versionId]: url }));
       try {
@@ -388,7 +403,7 @@ export default function Chat() {
       } catch {
         setProjectError('The review link was created, but your browser could not copy it. Copy the displayed link instead.');
       }
-      setActiveProject(await getDesignProject(currentProject.id, access.access_token));
+      setActiveProject(await getDesignProject(currentProject.id));
     } catch (error) {
       const message = axios.isAxiosError<{ detail?: string }>(error)
         ? error.response?.data?.detail || error.message
@@ -408,18 +423,17 @@ export default function Chat() {
   };
 
   const handleRevokeShareLink = async (versionId: string, linkId: string) => {
-    const access = projectAccess.find((project) => project.id === currentProject?.id);
-    if (!currentProject || !access || shareBusyVersionId) return;
+    if (!currentProject || shareBusyVersionId) return;
     setShareBusyVersionId(versionId);
     setProjectError('');
     try {
-      await revokeReviewLink(currentProject.id, linkId, access.access_token);
+      await revokeReviewLink(currentProject.id, linkId);
       setReviewLinkUrls((previous) => {
         const updated = { ...previous };
         delete updated[versionId];
         return updated;
       });
-      setActiveProject(await getDesignProject(currentProject.id, access.access_token));
+      setActiveProject(await getDesignProject(currentProject.id));
     } catch (error) {
       const message = axios.isAxiosError<{ detail?: string }>(error)
         ? error.response?.data?.detail || error.message
@@ -431,12 +445,11 @@ export default function Chat() {
   };
 
   const handleBuildRevisionList = async () => {
-    const access = projectAccess.find((project) => project.id === currentProject?.id);
-    if (!currentProject || !access || isProjectBusy) return;
+    if (!currentProject || isProjectBusy) return;
     setIsProjectBusy(true);
     setProjectError('');
     try {
-      const items = await syncRevisionItems(currentProject.id, access.access_token);
+      const items = await syncRevisionItems(currentProject.id);
       setRevisionItems(items);
       setRevisionDrafts(Object.fromEntries(items.map((item) => [
         item.id,
@@ -456,15 +469,13 @@ export default function Chat() {
     item: RevisionItem,
     decision: 'accepted' | 'dismissed'
   ) => {
-    const access = projectAccess.find((project) => project.id === currentProject?.id);
-    if (!currentProject || !access || isProjectBusy) return;
+    if (!currentProject || isProjectBusy) return;
     setIsProjectBusy(true);
     setProjectError('');
     try {
       const saved = await decideRevisionItem(
         currentProject.id,
         item.id,
-        access.access_token,
         decision,
         revisionDrafts[item.id] || item.instruction
       );
@@ -474,6 +485,19 @@ export default function Chat() {
         ? error.response?.data?.detail || error.message
         : error instanceof Error ? error.message : 'Revision decision could not be saved.';
       setProjectError(message);
+    } finally {
+      setIsProjectBusy(false);
+    }
+  };
+
+  const applyVersionChange = async (change: () => Promise<void>, projectId: string) => {
+    setIsProjectBusy(true);
+    setProjectError('');
+    try {
+      await change();
+      setActiveProject(await getDesignProject(projectId));
+    } catch (cause) {
+      setProjectError(cause instanceof Error ? cause.message : 'Could not update the version.');
     } finally {
       setIsProjectBusy(false);
     }
@@ -498,11 +522,11 @@ export default function Chat() {
     splitBriefItems(projectConstraints).join('\n') !== currentProject.brief.constraints.join('\n') ||
     splitBriefItems(projectAssumptions).join('\n') !== currentProject.brief.assumptions.join('\n') ||
     splitBriefItems(projectUnknowns).join('\n') !== currentProject.brief.unknowns.join('\n') ||
-    projectStyle !== currentProject.brief.style_direction
+    projectStyle !== currentProject.brief.style_direction || brandKitId !== (currentProject.brand_kit_id || '')
   );
 
   return (
-    <div className="flex h-screen bg-gray-50 text-gray-900 overflow-hidden">
+    <div className="flex h-[calc(100dvh-3rem)] bg-gray-50 text-gray-900 overflow-hidden">
       {/* Left Sidebar (Brief Transparency) */}
       <div className="w-80 bg-white border-r border-gray-200 flex flex-col p-6 overflow-y-auto">
         <div className="flex items-center justify-between mb-8">
@@ -520,13 +544,14 @@ export default function Chat() {
             <LayoutDashboard className="w-4 h-4" />
           </button>
         </div>
-        
+
         <h2 className="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-4">Design Brief</h2>
         <section className="mb-6 space-y-3 border-b border-gray-100 pb-5">
           <label className="block text-xs font-semibold text-gray-500">
             PROJECT
             <select
               value={selectedProjectId}
+              disabled={isLoading}
               onChange={(event) => {
                 setProjectError('');
                 setSelectedProjectId(event.target.value);
@@ -537,6 +562,17 @@ export default function Chat() {
               {projectAccess.map((project) => <option key={project.id} value={project.id}>{project.title}</option>)}
             </select>
           </label>
+          {legacyProjects.length > 0 && (
+            <details className="rounded-lg border border-gray-200 p-2 text-sm">
+              <summary className="cursor-pointer">Claim a legacy project</summary>
+              {legacyProjects.map((project) => (
+                <button key={project.id} type="button" disabled={isProjectBusy}
+                  className="my-1 block text-indigo-700 underline" onClick={() => void handleClaimProject(project)}>
+                  Claim {project.title}
+                </button>
+              ))}
+            </details>
+          )}
           {!currentProject && (
             <form onSubmit={handleCreateProject} className="space-y-2">
               <input
@@ -590,6 +626,12 @@ export default function Chat() {
                 <textarea value={projectAssumptions} onChange={(event) => setProjectAssumptions(event.target.value)} rows={2} placeholder="Assumptions (one per line)" className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm" />
                 <textarea value={projectUnknowns} onChange={(event) => setProjectUnknowns(event.target.value)} rows={2} placeholder="Unknowns (one per line)" className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm" />
                 <input value={projectStyle} onChange={(event) => setProjectStyle(event.target.value)} placeholder="Style direction" className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm" />
+                <label className="block text-xs">Brand kit<select className="w-full rounded border border-gray-300 p-2"
+                  value={brandKitId} onChange={(event) => setBrandKitId(event.target.value)}>
+                  <option value="">No brand kit</option>
+                  {brandKits.filter((kit) => (kit.workspace_id || null) === (currentProject.workspace_id || null)).map((kit) =>
+                    <option key={kit.id} value={kit.id}>{kit.name}</option>)}
+                </select></label>
                 <button type="submit" disabled={isProjectBusy || !projectTitleDraft.trim()} className="w-full rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-sm font-semibold text-indigo-700 disabled:opacity-50">
                   Save project brief
                 </button>
@@ -623,6 +665,36 @@ export default function Chat() {
                       )}
                       {reviewLinkUrls[version.id] && <p className="mt-1 break-all text-[10px] text-gray-600">{reviewLinkUrls[version.id]}</p>}
                     </div>
+                    <div className="mt-2 flex flex-wrap gap-2 text-indigo-700">
+                      {version.version_number !== currentProject.current_version &&
+                        <button className="underline" type="button" disabled={isProjectBusy} onClick={() =>
+                          void applyVersionChange(() => restoreVersion(currentProject.id, version.id), currentProject.id)}>
+                          Restore v{version.version_number}
+                        </button>}
+                      <button className="underline" type="button" aria-expanded={collaborationVersion === version.id}
+                        onClick={() => setCollaborationVersion(collaborationVersion === version.id ? '' : version.id)}>
+                        Annotations and approvals
+                      </button>
+                      {revisionItems.some((item) => item.version_id === version.id && item.decision === 'accepted') &&
+                        <button className="underline" type="button" disabled={isProjectBusy} onClick={() =>
+                          void applyVersionChange(async () => {
+                            const result = await regenerateVersion(currentProject.id, version.id);
+                            setCandidate({ project: currentProject.id, version: version.id, asset: result.asset_id });
+                          }, currentProject.id)}>Generate approved revision</button>}
+                    </div>
+                    {collaborationVersion === version.id &&
+                      <VersionCollaboration key={version.id} project={currentProject.id} version={version.id} image={versionImageUrls[version.id]} />}
+                    {candidate?.project === currentProject.id && candidate.version === version.id &&
+                      <div className="mt-2 space-y-1">
+                        <a className="block text-indigo-700 underline" href={assetUrl(candidate.asset)} target="_blank" rel="noreferrer">Preview generated revision</a>
+                        <button className="text-indigo-700 underline" type="button" disabled={isProjectBusy} onClick={() =>
+                          void applyVersionChange(async () => {
+                            const notes = revisionItems.filter((item) => item.version_id === version.id && item.decision === 'accepted')
+                              .map((item) => item.final_instruction).join('\n').slice(0, 2000);
+                            await saveAssetVersion(currentProject.id, candidate.asset, 'Generated revision', notes);
+                            setCandidate(undefined);
+                          }, currentProject.id)}>Save as a new version</button>
+                      </div>}
                     {version.feedback.length > 0 && (
                       <div className="mt-2 border-t border-gray-100 pt-2">
                         <p className="font-semibold">Reviewer feedback ({version.feedback.length})</p>
@@ -689,7 +761,7 @@ export default function Chat() {
             </>
           )}
           {projectError && <p role="alert" className="text-xs text-red-700">{projectError}</p>}
-          {!currentProject && <p className="text-xs text-gray-500">Projects and upload history are saved on this device. Keep your project access token private.</p>}
+          {!currentProject && <p className="text-xs text-gray-500">Projects and upload history are available from your account.</p>}
         </section>
         {brief ? (
           <div className="space-y-4">
@@ -712,153 +784,16 @@ export default function Chat() {
       <div className="flex-1 flex flex-col">
         {/* Chat History */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          {messages.map((msg) => (
-            <div key={msg.id} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-              <div className={`max-w-2xl rounded-2xl px-6 py-4 ${
-                msg.role === 'user' 
-                  ? 'bg-indigo-600 text-white shadow-md' 
-                  : 'bg-white border border-gray-200 shadow-sm'
-              }`}>
-                <p className="whitespace-pre-wrap">{msg.text}</p>
-
-                {msg.designReview && (
-                  <div className="mt-4 space-y-4 text-sm text-gray-800">
-                    {msg.designId && <p className="text-xs text-gray-500">Saved design ID: {msg.designId}</p>}
-                    {msg.imageUrl && (
-                      <img src={msg.imageUrl} alt="Uploaded design under review" className="max-h-96 w-full rounded-lg border border-gray-200 object-contain bg-gray-50" />
-                    )}
-                    <section className="rounded-lg border border-indigo-100 bg-indigo-50 p-4">
-                      <h3 className="font-semibold text-indigo-900">Summary</h3>
-                      <p className="mt-1">{msg.designReview.summary}</p>
-                      <h4 className="mt-3 font-semibold text-indigo-900">Current state</h4>
-                      <p className="mt-1">{msg.designReview.current_state}</p>
-                    </section>
-                    <section>
-                      <h3 className="font-semibold">Visible observations</h3>
-                      <ul className="mt-1 list-disc space-y-1 pl-5">
-                        {msg.designReview.visual_observations.map((item, index) => <li key={index}>{item}</li>)}
-                      </ul>
-                    </section>
-                    <section>
-                      <h3 className="font-semibold">Requirements check</h3>
-                      {msg.designReview.requirement_checks.length ? (
-                        <ul className="mt-1 space-y-2">
-                          {msg.designReview.requirement_checks.map((item, index) => (
-                            <li key={index} className="rounded-md border border-gray-200 p-2">
-                              <span className="font-medium">{item.requirement} — {item.status}</span>
-                              <p>{item.notes}</p>
-                            </li>
-                          ))}
-                        </ul>
-                      ) : <p className="mt-1 text-gray-600">No stated requirements were available to check.</p>}
-                    </section>
-                    <section>
-                      <h3 className="font-semibold">Suggested improvements</h3>
-                      <ul className="mt-1 space-y-2">
-                        {msg.designReview.feedback.map((item, index) => (
-                          <li key={index} className="rounded-md border border-gray-200 p-2">
-                            <span className="font-medium capitalize">{item.priority} priority: {item.suggestion}</span>
-                            <p>{item.reason}</p>
-                          </li>
-                        ))}
-                      </ul>
-                    </section>
-                    <section className="grid gap-3 sm:grid-cols-2">
-                      <div>
-                        <h3 className="font-semibold">Views identified</h3>
-                        <p>{msg.designReview.supplied_views.length ? msg.designReview.supplied_views.join(', ') : 'No view could be identified with confidence.'}</p>
-                      </div>
-                      <div>
-                        <h3 className="font-semibold">Constraints noted</h3>
-                        <p>{msg.designReview.constraints_provided.length ? msg.designReview.constraints_provided.join('; ') : 'No constraints were supplied.'}</p>
-                      </div>
-                      <div>
-                        <h3 className="font-semibold">Unknowns</h3>
-                        <ul className="list-disc pl-5">
-                          {msg.designReview.unknowns.map((item, index) => <li key={index}>{item}</li>)}
-                        </ul>
-                      </div>
-                      <div>
-                        <h3 className="font-semibold">Limitations</h3>
-                        <ul className="list-disc pl-5">
-                          {msg.designReview.limitations.map((item, index) => <li key={index}>{item}</li>)}
-                        </ul>
-                      </div>
-                    </section>
-                  </div>
-                )}
-                
-                {/* Render Variations if available */}
-                {msg.imageUrls && msg.imageUrls.length > 0 && (
-                  <div className="mt-4 bg-gray-50 rounded-xl p-4 border border-gray-100">
-                    {msg.imageUrls.length > 1 && (
-                      <div className="mb-4 flex items-center justify-between">
-                        <p className="text-sm font-semibold text-gray-700">Select a variation:</p>
-                        <button 
-                          onClick={() => sendMessage("Regenerate this with a slightly different style and composition to give me more options")}
-                          disabled={isLoading}
-                          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-indigo-600 bg-indigo-50 border border-indigo-100 rounded-lg hover:bg-indigo-100 transition-colors disabled:opacity-50"
-                        >
-                          <Sparkles className="w-3.5 h-3.5" />
-                          Regenerate Variants
-                        </button>
-                      </div>
-                    )}
-                    {msg.imageUrls.length > 1 && (
-                      <div className="flex gap-3 overflow-x-auto pb-2 mb-4">
-                          {msg.imageUrls.map((url, idx) => (
-                            <button
-                              key={idx}
-                              onClick={() => {
-                                const newMessages = [...messages];
-                                const msgIndex = newMessages.findIndex(m => m.id === msg.id);
-                                if (msgIndex !== -1) {
-                                  newMessages[msgIndex].selectedImageIndex = idx;
-                                  setMessages(newMessages);
-                                }
-                              }}
-                              className={`relative rounded-lg overflow-hidden border-2 transition-all shrink-0 ${
-                                msg.selectedImageIndex === idx ? 'border-indigo-600 shadow-md scale-105' : 'border-transparent hover:border-gray-300 opacity-70 hover:opacity-100'
-                              }`}
-                            >
-                              <img 
-                                src={`http://localhost:8000/outputs/${url.split(/[\\/]/).pop()}`} 
-                                alt={`Variation ${idx + 1}`} 
-                                className="w-24 h-24 object-cover"
-                              />
-                            </button>
-                          ))}
-                        </div>
-                    )}
-                    
-                    <div className="border border-gray-200 rounded-xl overflow-hidden bg-white">
-                      <img 
-                        src={`http://localhost:8000/outputs/${msg.imageUrls[msg.selectedImageIndex || 0].split(/[\\/]/).pop()}`} 
-                        alt="Selected generated design" 
-                        className="w-full h-auto"
-                      />
-                      <div className="p-4 border-t border-gray-100">
-                        <ActionPanel imagePath={msg.imageUrls[msg.selectedImageIndex || 0].split(/[\\/]/).pop() || ""} />
-                      </div>
-                    </div>
-                  </div>
-                )}
-                
-                {/* Fallback for old single images */}
-                {msg.imageUrl && !msg.imageUrls && (
-                  <div className="mt-4 border rounded-xl overflow-hidden bg-gray-50 p-4">
-                    <img 
-                      src={`http://localhost:8000/outputs/${msg.imageUrl.split(/[\\/]/).pop()}`} 
-                      alt="Generated design" 
-                      className="w-full max-w-md h-auto rounded-lg shadow-sm mb-4"
-                    />
-                    <ActionPanel imagePath={msg.imageUrl.split(/[\\/]/).pop() || msg.imageUrl} />
-                  </div>
-                )}
-              </div>
-            </div>
+          {messages.map((message) => (
+            <ChatMessage key={message.id} msg={message} isLoading={isLoading || isProjectBusy}
+              onRegenerate={() => void sendMessage('Regenerate with a different composition.')}
+              onSelect={(index) => setMessages((existing) => existing.map((item) =>
+                item.id === message.id ? { ...item, selectedImageIndex: index } : item))}
+              onSave={currentProject ? (assetId) => void applyVersionChange(async () => {
+                await saveAssetVersion(currentProject.id, assetId, 'Generated design', '');
+              }, currentProject.id) : undefined} />
           ))}
-          
+
           {isLoading && (
             <div className="flex justify-start">
               <div className="bg-white border border-gray-200 rounded-2xl px-6 py-4 shadow-sm flex items-center gap-2">
@@ -906,7 +841,7 @@ export default function Chat() {
               <textarea value={versionNotes} onChange={(event) => setVersionNotes(event.target.value)} maxLength={2000} rows={2} placeholder="Optional change notes" className="mt-1 w-full rounded-lg border border-gray-300 bg-white p-3 text-gray-900" />
             </label>
             {reviewError && <p role="alert" className="mt-2 text-sm text-red-700">{reviewError}</p>}
-            <p className="mt-2 text-xs text-gray-500">PNG, JPEG, or WebP, up to 10 MB. Reviewer links grant access to that version until revoked. AI observations are not professional or regulatory approval.</p>
+            <p className="mt-2 text-xs text-gray-500">PNG, JPEG, or WebP, up to 10 MB. Reviewer links grant temporary access to the selected version. AI observations are not professional or regulatory approval.</p>
           </form>
           <form onSubmit={handleSend} className="max-w-4xl mx-auto flex gap-4">
             <input

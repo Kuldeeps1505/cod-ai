@@ -5,10 +5,16 @@ Takes a single design brief/prompt and generates two CONCEPTUALLY DIFFERENT
 prompt interpretations, then calls FLUX on both.
 Returns two images for the user to compare side-by-side.
 """
-import os
+
 import asyncio
+import logging
+import os
+
 from huggingface_hub import InferenceClient
+
 from .flux_client import generate_image_flux
+
+logger = logging.getLogger(__name__)
 
 _AB_SYSTEM_PROMPT = """You are a creative director specializing in A/B testing design concepts.
 
@@ -28,14 +34,16 @@ Respond ONLY with valid JSON in this format:
 }
 """
 
+
 def generate_ab_prompts(brief_prompt: str, hf_token: str) -> dict:
     """Uses LLM to create two conceptually different prompts for A/B testing."""
-    import json, re
-    
+    import json
+    import re
+
     try:
-        client = InferenceClient(token=hf_token)
+        client = InferenceClient(token=hf_token, timeout=20)
         response = client.chat_completion(
-            model="Qwen/Qwen2.5-72B-Instruct",
+            model=os.getenv("HF_TEXT_MODEL", "Qwen/Qwen2.5-72B-Instruct"),
             messages=[
                 {"role": "system", "content": _AB_SYSTEM_PROMPT},
                 {"role": "user", "content": f"Design brief:\n{brief_prompt}\n\nGenerate two A/B variants:"},
@@ -43,22 +51,29 @@ def generate_ab_prompts(brief_prompt: str, hf_token: str) -> dict:
             max_tokens=600,
             temperature=0.8,
         )
-        raw = response.choices[0].message.content.strip()
+        raw = (response.choices[0].message.content or "").strip()
         # Strip markdown fences
         clean = re.sub(r"```(?:json)?", "", raw).replace("```", "").strip()
-        return json.loads(clean)
+        result = json.loads(clean)
+        for name in ["variant_a", "variant_b"]:
+            if not all(
+                isinstance(result[name][key], str) and 0 < len(result[name][key]) <= 4000
+                for key in ["concept", "prompt"]
+            ):
+                raise ValueError("Invalid variant response.")
+        return result
     except Exception as e:
-        print(f"[ABTestAgent] LLM failed: {e}. Using fallback variants.")
+        logger.info("ab_prompt_fallback type=%s", type(e).__name__)
         # Fallback: two simple variations
         return {
             "variant_a": {
                 "concept": "Minimalist & Clean",
-                "prompt": f"{brief_prompt}, minimalist design, clean white background, simple typography"
+                "prompt": f"{brief_prompt}, minimalist design, clean white background, simple typography",
             },
             "variant_b": {
                 "concept": "Bold & Vivid",
-                "prompt": f"{brief_prompt}, bold vibrant colors, dramatic lighting, high contrast, energetic composition"
-            }
+                "prompt": f"{brief_prompt}, bold vibrant colors, dramatic lighting, high contrast, energetic composition",
+            },
         }
 
 
@@ -72,25 +87,29 @@ async def run_ab_test(brief_prompt: str) -> dict:
     }
     """
     hf_token = os.getenv("HF_TOKEN")
-    
-    variants = generate_ab_prompts(brief_prompt, hf_token) if hf_token else {
-        "variant_a": {"concept": "Minimalist", "prompt": f"{brief_prompt}, minimalist"},
-        "variant_b": {"concept": "Bold", "prompt": f"{brief_prompt}, bold vibrant colors"},
-    }
-    
+
+    variants = (
+        generate_ab_prompts(brief_prompt, hf_token)
+        if hf_token
+        else {
+            "variant_a": {"concept": "Minimalist", "prompt": f"{brief_prompt}, minimalist"},
+            "variant_b": {"concept": "Bold", "prompt": f"{brief_prompt}, bold vibrant colors"},
+        }
+    )
+
     prompt_a = variants["variant_a"]["prompt"]
     prompt_b = variants["variant_b"]["prompt"]
-    
-    print(f"[ABTestAgent] Generating Variant A: {variants['variant_a']['concept']}")
-    print(f"[ABTestAgent] Generating Variant B: {variants['variant_b']['concept']}")
-    
-    # Run both FLUX calls concurrently
-    loop = asyncio.get_event_loop()
-    path_a, path_b = await asyncio.gather(
-        loop.run_in_executor(None, generate_image_flux, prompt_a),
-        loop.run_in_executor(None, generate_image_flux, prompt_b),
+
+    results = await asyncio.gather(
+        asyncio.to_thread(generate_image_flux, prompt_a, seed=1),
+        asyncio.to_thread(generate_image_flux, prompt_b, seed=2),
+        return_exceptions=True,
     )
-    
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    path_a, path_b = results
+
     return {
         "variant_a": {**variants["variant_a"], "image_path": path_a},
         "variant_b": {**variants["variant_b"], "image_path": path_b},

@@ -1,0 +1,8 @@
+-r requirements.txt
+pytest>=9,<10
+httpx2>=2.16,<3
+ruff>=0.17,<1
+mypy>=2,<3
+bandit>=1.9,<2
+pip-audit>=2.10,<3
+locust>=2.47,<3
