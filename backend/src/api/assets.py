@@ -95,7 +95,7 @@ def asset_library(
               WHEN a.mime_type = 'application/zip' THEN 'Design export' ELSE 'Design image' END) AS title
             FROM design_assets a LEFT JOIN generation_jobs j ON j.id = a.job_id
             WHERE a.owner_id = ? AND (a.archived_at IS NOT NULL) = ?
-              AND (? = 'all' OR (? = 'image' AND a.mime_type LIKE 'image/%') OR
+              AND (? = 'all' OR (? = 'image' AND a.mime_type LIKE ?) OR
                    (? = 'export' AND a.mime_type = 'application/zip'))
               AND (? = '' OR LOWER(COALESCE(a.title, 'design') || ' ' || a.id || ' ' ||
                    COALESCE(j.kind, '') || ' ' || a.mime_type) LIKE ?)
@@ -110,6 +110,7 @@ def asset_library(
                 archived,
                 kind,
                 kind,
+                "image/%",
                 kind,
                 search,
                 f"%{search.casefold().strip()}%",

@@ -269,3 +269,25 @@ def test_chat_replay_dispatches_on_commit_without_scheduler(stack):
     assert [item["id"] for item in client.get("/api/v1/jobs?state=COMPLETED").json()["items"]] == [job]
     with database() as db:
         assert db.execute("SELECT COUNT(*) AS total FROM job_attempts").fetchone()["total"] == 1
+
+
+def test_postgres_asset_catalog_search_and_cursor(stack):
+    application, _ = stack
+    client = make_client(application, f"catalog-{uuid.uuid4().hex[:8]}@example.com")
+    for index in range(2):
+        uploaded = client.post(
+            "/api/v1/assets",
+            files={"file": (f"cover {index}.png", png_bytes(), "image/png")},
+        )
+        assert uploaded.status_code == 201, uploaded.text
+    first = client.get("/api/v1/asset-library", params={"kind": "image", "search": "cover", "limit": 1})
+    assert first.status_code == 200, first.text
+    page = first.json()
+    assert len(page["items"]) == 1 and page["next_cursor"] == page["items"][0]["id"]
+    second = client.get(
+        "/api/v1/asset-library",
+        params={"kind": "image", "search": "cover", "limit": 1, "after": page["next_cursor"]},
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["items"][0]["id"] != page["items"][0]["id"]
+    assert second.json()["next_cursor"] is None

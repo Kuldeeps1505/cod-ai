@@ -1,8 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 from conftest import make_client
 
-from src import job_store, operations, refinement_agent
+from src import flux_client, job_store, operations, refinement_agent
 from src.database import database
 from src.design_review import VisualCriteria, VisualEvaluation
 from src.errors import ApiError
@@ -78,6 +79,30 @@ def test_retry_backoff_and_permanent_error_metadata(signed_in, monkeypatch):
     assert result["state"] == "FAILED" and result["attempt"] == 2
     assert result["error"]["code"] == "BAD_INPUT"
     assert signed_in.post(f"/api/v1/jobs/{identifier}/retry").json()["job"]["state"] == "PENDING"
+
+
+def test_image_provider_payment_failure_explains_billing_and_stops_job(signed_in, monkeypatch):
+    class PaymentRequired(Exception):
+        response = SimpleNamespace(status_code=402)
+
+    class Provider:
+        def text_to_image(self, **kwargs):
+            raise PaymentRequired("private provider response")
+
+    monkeypatch.setenv("AI_IMAGE_MODE", "provider")
+    monkeypatch.setenv("HF_TOKEN", "test-token")
+    monkeypatch.setattr(flux_client, "InferenceClient", lambda **kwargs: Provider())
+    identifier = submit(signed_in).json()["job"]["id"]
+
+    run_job(identifier)
+
+    job = signed_in.get(f"/api/v1/jobs/{identifier}").json()
+    assert job["state"] == "FAILED" and job["attempt"] == 1
+    assert job["error"]["code"] == "AI_PROVIDER_PAYMENT_REQUIRED"
+    assert "Inference Providers credits and billing" in job["error"]["message"]
+    assert "private provider response" not in job["error"]["message"]
+    assert job["error"]["retryable"] is False
+    assert signed_in.get(f"/api/v1/jobs/{identifier}/result").status_code == 409
 
 
 def test_lease_expiration_prevents_old_attempt_from_publishing(signed_in):

@@ -108,6 +108,12 @@ def _provider_image(prompt: str, width: int, height: int, seed: int | None, toke
             or isinstance(exc, ConnectionError)
         )
         logger.warning("image_provider_failed type=%s status=%s", type(exc).__name__, status)
+        if status == 402:
+            raise ApiError(
+                402,
+                "AI_PROVIDER_PAYMENT_REQUIRED",
+                "Hugging Face blocked image generation. Check your Inference Providers credits and billing before retrying.",
+            ) from exc
         if status == 429:
             raise ApiError(
                 503,

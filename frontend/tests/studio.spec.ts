@@ -280,7 +280,7 @@ test('navigation, themes, responsive widths and WCAG A/AA checks', async ({ page
   await page.getByRole('button', { name: 'Open navigation' }).click();
   await expect(page.getByRole('dialog', { name: 'CoD AI workspace' })).toBeVisible();
   await page.getByRole('dialog').getByRole('link', { name: 'Assets' }).click();
-  await expect(page.getByRole('heading', { name: 'Assets' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Assets', exact: true })).toBeVisible();
 });
 
 test('brand kit context, standalone design review, and reversible asset archive', async ({ page }) => {
