@@ -64,5 +64,5 @@ celerybeat-schedule*
 Thumbs.db
 
 # Local documentation and UI captures
-/docs/
+# /docs/
 frontend/CLAUDE.md
