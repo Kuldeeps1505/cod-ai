@@ -19,7 +19,13 @@ def enrich_prompt(brief: DesignBrief) -> str:
     if brief.palette:
         parts.append(f"using a {brief.palette} color palette")
         
+    if brief.aspect_ratio:
+        parts.append(f"with a {brief.aspect_ratio} aspect ratio")
+
     if brief.mood:
         parts.append(f"with a {brief.mood} mood")
+
+    if brief.text_to_include:
+        parts.append(f'with the exact text "{brief.text_to_include}"')
         
     return " ".join(parts) + ", high quality, detailed, professional."
