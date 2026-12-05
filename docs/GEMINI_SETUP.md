@@ -101,10 +101,35 @@ Update your backend settings and restart Uvicorn. Remove stale `AI_IMAGE_MODE` o
 | Use | `AI_TEXT_PROVIDER` | `AI_IMAGE_PROVIDER` | `AI_VISION_PROVIDER` | Additional settings |
 | --- | --- | --- | --- | --- |
 | Official Gemini | `gemini_api` | `gemini_api` | `gemini_api` | API key and selected models |
+| Cloudflare images with Gemini review | `gemini_api` | `cloudflare` | `gemini_api` | Workers AI account ID and token for images, Gemini key and models for text and vision |
 | Existing Hugging Face | `huggingface` | `huggingface` | `huggingface` | `HF_TOKEN` and optional `HF_TEXT_MODEL`, `HF_IMAGE_MODEL`, `HF_VISION_MODEL` |
 | Local text and vision with prerecorded images | `ollama` | `replay` | `ollama` | `AI_DEMO_MODE=true`, `AI_REPLAY_DIR`, `OLLAMA_MODEL`, `OLLAMA_VISION_MODEL` |
 | Offline classroom | `mock` | `replay` | `mock` | `AI_DEMO_MODE=true`, `AI_REPLAY_DIR` |
 | All fixtures | `mock` | `mock` | `mock` | None |
+
+### Cloudflare Workers AI
+
+In the Workers AI dashboard, select **Use REST API**. Copy the account ID and create a Workers AI API token scoped to that account. Cloudflare's free daily allocation is shared across Workers AI models. [Cloudflare REST setup](https://developers.cloudflare.com/workers-ai/get-started/rest-api/) · [Free allocation and model usage](https://developers.cloudflare.com/workers-ai/platform/pricing/)
+
+Set these values privately in `backend/.env`.
+
+```dotenv
+AI_IMAGE_PROVIDER=cloudflare
+AI_IMAGE_MODE=provider
+CLOUDFLARE_ACCOUNT_ID=
+CLOUDFLARE_API_TOKEN=
+```
+
+Restart with `./run.sh --configured` from the repository root. Chat variations, agents, and approved revisions route image requests to FLUX.2 Klein 4B. Reference edits send a resized copy of the selected private design and save the result as a new version. [Cloudflare model documentation](https://developers.cloudflare.com/workers-ai/models/flux-2-klein-4b/)
+
+Run either standalone check from the repository root. The first checks account access and model availability. The second generates and saves one image and counts toward the Workers AI allocation.
+
+```bash
+(cd backend && .venv/bin/python -m src.providers.smoke --provider cloudflare --live models)
+(cd backend && .venv/bin/python -m src.providers.smoke --provider cloudflare --live image)
+```
+
+### Local models and provider errors
 
 For Ollama, start the local server and pick installed models from `ollama list`. Set `OLLAMA_VISION_MODEL` to one with image input support. CoD AI sends requests to `127.0.0.1` on `OLLAMA_PORT` (default 11434). [Ollama chat API](https://docs.ollama.com/api/chat)
 

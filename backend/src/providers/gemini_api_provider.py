@@ -9,12 +9,11 @@ from pathlib import Path
 
 import httpx
 
-from .base import ImageOutput, Provider, ProviderError
+from .base import IMAGE_RATIOS, ImageOutput, Provider, ProviderError
 from .http import request_json
 
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 SLOT_DIRECTORY = Path(f"/tmp/codai-gemini-{os.getuid()}") if os.name == "posix" else None
-IMAGE_RATIOS = frozenset({"1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"})
 
 
 @contextmanager

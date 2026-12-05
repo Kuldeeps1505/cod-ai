@@ -10,6 +10,7 @@ from typing import Literal, TypeVar
 from pydantic import BaseModel
 
 Capability = Literal["text", "vision", "image", "edit"]
+IMAGE_RATIOS = frozenset({"1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"})
 Result = TypeVar("Result", bound=BaseModel)
 Message = dict[str, str]
 logger = logging.getLogger("codai.providers")

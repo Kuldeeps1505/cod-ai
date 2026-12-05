@@ -9,9 +9,8 @@ from pathlib import Path
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .project_store import IMAGE_FORMATS, MAX_IMAGE_PIXELS
-from .providers.base import AssetInfo, GeneratedAsset, ImageInput, ProviderError
+from .providers.base import IMAGE_RATIOS, AssetInfo, GeneratedAsset, ImageInput, ProviderError
 from .providers.factory import get_provider, make_provider
-from .providers.gemini_api_provider import IMAGE_RATIOS
 
 OUTPUT_DIR = Path(__file__).resolve().parent.parent / "outputs"
 MAX_PROVIDER_IMAGE_BYTES = 30 * 1024 * 1024

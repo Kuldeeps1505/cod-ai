@@ -6,6 +6,8 @@ import os
 import sys
 import threading
 import time
+from email import policy
+from email.parser import BytesParser
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock
@@ -21,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src import api_routes, flux_client, project_store
 from src.brief_parser import parse_brief
 from src.design_review import review_design_image
+from src.providers import cloudflare_provider as cloudflare
 from src.providers import gemini_api_provider as gemini
 from src.providers.base import ProviderError
 from src.providers.factory import get_provider, load_settings
@@ -28,9 +31,9 @@ from src.providers.gemini_api_provider import GeminiApiProvider, inference_slot
 from src.schemas import DesignBrief
 
 
-def png(color="blue"):
+def png(color="blue", size=(13, 8)):
     buffer = BytesIO()
-    Image.new("RGB", (13, 8), color).save(buffer, format="PNG")
+    Image.new("RGB", size, color).save(buffer, format="PNG")
     return buffer.getvalue()
 
 
@@ -67,6 +70,134 @@ def app_client():
     app = FastAPI()
     app.include_router(api_routes.router, prefix="/api")
     return TestClient(app)
+
+
+@pytest.fixture
+def cloudflare_transport(monkeypatch):
+    monkeypatch.setenv("AI_DEMO_MODE", "true")
+    monkeypatch.setenv("AI_TEXT_PROVIDER", "mock")
+    monkeypatch.setenv("AI_IMAGE_PROVIDER", "cloudflare")
+    monkeypatch.setenv("AI_IMAGE_MODE", "provider")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "a" * 32)
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "test-token")
+    real_client = httpx.Client
+
+    def attach(callback):
+        monkeypatch.setattr(cloudflare.httpx, "Client", lambda **kwargs: real_client(
+            transport=httpx.MockTransport(callback), **kwargs,
+        ))
+
+    return attach
+
+
+def multipart_fields(request):
+    content_type = request.headers["content-type"]
+    assert content_type.startswith("multipart/form-data; boundary=")
+    message = BytesParser(policy=policy.default).parsebytes(
+        f"Content-Type: {content_type}\r\n\r\n".encode() + request.content,
+    )
+    return {part.get_param("name", header="content-disposition"): part for part in message.iter_parts()}
+
+
+def cloudflare_image(data):
+    return httpx.Response(200, json={"success": True, "result": {"image": base64.b64encode(data).decode()}})
+
+
+def test_cloudflare_generates_studio_chat_variations(cloudflare_transport, monkeypatch, tmp_path):
+    generate_asset = flux_client.generate_asset
+    monkeypatch.setattr(flux_client, "generate_asset", lambda prompt, **kwargs: generate_asset(
+        prompt, output_dir=tmp_path, **kwargs,
+    ))
+    prompts = []
+
+    def respond(request):
+        assert request.method == "POST"
+        assert request.url == f"https://api.cloudflare.com/client/v4/accounts/{'a' * 32}/ai/run/{cloudflare.IMAGE_MODEL}"
+        assert request.headers["Authorization"] == "Bearer test-token"
+        parts = multipart_fields(request)
+        assert set(parts) == {"prompt", "width", "height"}
+        assert parts["width"].get_content() == parts["height"].get_content() == "1024"
+        prompts.append(parts["prompt"].get_content())
+        return cloudflare_image(png(size=(16, 16)))
+
+    cloudflare_transport(respond)
+    response = app_client().post("/api/chat", json={
+        "session_id": "cloudflare-chat", "message": "A vibrant minimalist square poster for the art show",
+    })
+    assert response.status_code == 200
+    assert len(prompts) == 2 and prompts[0] != prompts[1]
+    result = response.json()
+    for filename, asset in zip(result["generated_image_urls"], result["generated_assets"], strict=True):
+        assert asset["source"] == "generated" and asset["provider"] == "cloudflare"
+        assert asset["model"] == cloudflare.IMAGE_MODEL
+        assert asset["parameters"] == {"requested_width": "1024", "requested_height": "1024"}
+        assert (tmp_path / filename).is_file()
+
+
+def test_cloudflare_reference_edit_saves_new_private_version(cloudflare_transport, monkeypatch, tmp_path):
+    monkeypatch.setenv("CODAI_PROJECT_DB", str(tmp_path / "projects.db"))
+    monkeypatch.setenv("CODAI_UPLOAD_DIR", str(tmp_path / "uploads"))
+    project = project_store.create_project("Classroom artwork", "branding", {})
+    project_id, token = project["id"], project["access_token"]
+    source = png("white", size=(1200, 800))
+    first = project_store.add_version(project_id, token, source, "source.png", "Initial", "")
+    item = project_store.add_revision_item(project_id, token, first["id"], "owner", "change", "Use cobalt accents", "")
+    project_store.decide_revision_item(project_id, item["id"], token, "accepted", "Use cobalt accents")
+
+    def respond(request):
+        parts = multipart_fields(request)
+        assert "Use cobalt accents" in parts["prompt"].get_content()
+        assert parts["input_image_0"].get_content_type() == "image/png"
+        with Image.open(BytesIO(parts["input_image_0"].get_payload(decode=True))) as reference:
+            assert reference.size == (511, 341)
+            assert reference.getpixel((0, 0)) == (255, 255, 255, 255)
+        return cloudflare_image(png("blue", size=(24, 16)))
+
+    transport = Mock(side_effect=respond)
+    cloudflare_transport(transport)
+    client = app_client()
+    url = f"/api/projects/{project_id}/versions/{first['id']}"
+    denied = client.post(f"{url}/regenerate", headers={"X-Project-Token": "wrong"}, json={"mode": "edit"})
+    assert denied.status_code == 404
+    transport.assert_not_called()
+    headers = {"X-Project-Token": token}
+    saved = client.post(f"{url}/regenerate", headers=headers, json={"mode": "edit"})
+    assert saved.status_code == 201, saved.text
+    version = saved.json()
+    assert version["source_version_id"] == first["id"]
+    assert version["generation"]["provider"] == "cloudflare"
+    assert client.get(f"{url}/image", headers=headers).content == source
+    edited = client.get(f"/api/projects/{project_id}/versions/{version['id']}/image", headers=headers)
+    assert edited.headers["Cache-Control"] == "private, no-store" and edited.content != source
+    transport.assert_called_once()
+
+
+def test_cloudflare_catalog_check_uses_no_generation(cloudflare_transport):
+    def respond(request):
+        assert request.method == "GET" and request.url.path.endswith("/ai/models/search")
+        assert request.url.params["search"] == "flux-2-klein-4b"
+        return httpx.Response(200, json={"success": True, "result": [{"name": cloudflare.IMAGE_MODEL}]})
+
+    cloudflare_transport(respond)
+    assert get_provider("image").check_health()["models"] == [{"name": cloudflare.IMAGE_MODEL}]
+
+
+def test_cloudflare_quota_response_is_forwarded(cloudflare_transport):
+    transport = Mock(return_value=httpx.Response(429, headers={"Retry-After": "17"}))
+    cloudflare_transport(transport)
+    response = app_client().post("/api/agent/trend-generate", json={"prompt": "A club poster"})
+    assert response.status_code == 429 and response.headers["Retry-After"] == "17"
+    assert response.json()["code"] == "rate_limit"
+    transport.assert_called_once()
+
+
+@pytest.mark.parametrize(("result", "error_code"), [({}, "missing_image"), ({"image": "@@@"}, "image_download")])
+def test_cloudflare_rejects_unusable_image_responses(cloudflare_transport, tmp_path, result, error_code):
+    cloudflare_transport(lambda request: httpx.Response(200, json={"success": True, "result": result}))
+    with pytest.raises(ProviderError) as error:
+        flux_client.generate_asset("Draw a poster", output_dir=tmp_path)
+    assert error.value.code == error_code
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_model_discovery_uses_pagination_and_backend_key(gemini_transport):

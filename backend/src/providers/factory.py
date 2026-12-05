@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .base import Capability, Provider, ProviderError
+from .cloudflare_provider import CloudflareProvider
 from .gemini_api_provider import GeminiApiProvider
 from .gemini_web_provider import UNAVAILABLE_MESSAGE
 from .huggingface_provider import HuggingFaceProvider
@@ -11,6 +12,7 @@ from .local_provider import LocalProvider
 from .mock_provider import MockProvider, ReplayProvider
 
 PROVIDERS = {
+    "cloudflare": CloudflareProvider,
     "huggingface": HuggingFaceProvider,
     "gemini_api": GeminiApiProvider,
     "ollama": LocalProvider,
@@ -92,6 +94,8 @@ def load_settings() -> Settings:
 
 def make_provider(name: str, settings: Settings | None = None, *, hf_token: str | None = None) -> Provider:
     settings = settings or load_settings()
+    if name == "cloudflare":
+        return CloudflareProvider(os.getenv("CLOUDFLARE_ACCOUNT_ID"), os.getenv("CLOUDFLARE_API_TOKEN"), settings.timeout)
     if name == "gemini_api":
         default = _model("GEMINI_MODEL")
         image = _model("GEMINI_IMAGE_MODEL", default)
