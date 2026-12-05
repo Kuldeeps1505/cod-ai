@@ -16,6 +16,7 @@ TABLE_COLUMNS = {
         "filename", "original_filename", "mime_type", "size_bytes",
         "review_json", "created_at",
     ),
+    "version_generations": ("version_id", "source_version_id", "asset_json"),
     "review_links": (
         "id", "project_id", "version_id", "token_hash", "created_at", "revoked_at",
     ),

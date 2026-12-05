@@ -39,7 +39,7 @@ def test_review_design_image_sends_image_and_validates_model_output(monkeypatch)
     payload = review_payload()
 
     class FakeClient:
-        def __init__(self, token):
+        def __init__(self, token, timeout):
             assert token == "test-token"
 
         def chat_completion(self, **kwargs):
@@ -52,7 +52,7 @@ def test_review_design_image_sends_image_and_validates_model_output(monkeypatch)
             )
 
     monkeypatch.setenv("HF_TOKEN", "test-token")
-    monkeypatch.setattr("src.design_review.InferenceClient", FakeClient)
+    monkeypatch.setattr("src.providers.huggingface_provider.InferenceClient", FakeClient)
 
     review = review_design_image(b"image-bytes", "image/png", "house_layout", "2 bedrooms")
 
@@ -64,7 +64,7 @@ def test_review_design_image_sends_image_and_validates_model_output(monkeypatch)
 def test_review_design_image_requires_provider_configuration(monkeypatch):
     monkeypatch.delenv("HF_TOKEN", raising=False)
 
-    with pytest.raises(RuntimeError, match="configure HF_TOKEN"):
+    with pytest.raises(RuntimeError, match="Configure HF_TOKEN"):
         review_design_image(b"image-bytes", "image/png", "general", "")
 
 

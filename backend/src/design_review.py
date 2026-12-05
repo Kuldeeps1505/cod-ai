@@ -1,11 +1,9 @@
-import base64
-import json
-import os
-import re
 from typing import Literal
 
-from huggingface_hub import InferenceClient
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
+
+from .providers.base import ImageInput
+from .providers.factory import get_provider
 
 
 class RequirementCheck(BaseModel):
@@ -20,6 +18,13 @@ class ReviewSuggestion(BaseModel):
     reason: str
 
 
+class EvaluationScores(BaseModel):
+    hierarchy: int = Field(ge=1, le=5)
+    readability: int = Field(ge=1, le=5)
+    composition: int = Field(ge=1, le=5)
+    requirement_fit: int | None = Field(default=None, ge=1, le=5)
+
+
 class DesignReview(BaseModel):
     summary: str
     current_state: str
@@ -30,6 +35,8 @@ class DesignReview(BaseModel):
     constraints_provided: list[str]
     unknowns: list[str]
     limitations: list[str]
+    design_issues: list[str] = Field(default_factory=list)
+    evaluation_scores: EvaluationScores | None = None
 
 
 CATEGORY_GUIDANCE = {
@@ -57,27 +64,12 @@ REVIEW_LIMITATIONS = [
 ]
 
 
-def _extract_json(text: str) -> str:
-    cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text, flags=re.IGNORECASE)
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start < 0 or end < start:
-        raise ValueError("Vision model did not return a JSON object.")
-    return cleaned[start : end + 1]
-
-
 def review_design_image(
     image_bytes: bytes,
     mime_type: str,
     category: str,
     brief: str,
 ) -> DesignReview:
-    token = os.getenv("HF_TOKEN")
-    if not token:
-        raise RuntimeError("AI design review is unavailable: configure HF_TOKEN on the backend.")
-
-    model = os.getenv("HF_VISION_MODEL", "Qwen/Qwen2.5-VL-7B-Instruct")
-    encoded_image = base64.b64encode(image_bytes).decode("ascii")
     prompt = (
         f"Review category: {category}\n"
         f"Category-specific guidance: {CATEGORY_GUIDANCE[category]}\n"
@@ -88,7 +80,10 @@ def review_design_image(
         '"requirement_checks":[{"requirement":"string","status":"addressed|partially addressed|not visible|unclear","notes":"string"}],'
         '"feedback":[{"priority":"high|medium|low","suggestion":"string","reason":"string"}],'
         '"supplied_views":["string"],"constraints_provided":["string"],'
-        '"unknowns":["string"],"limitations":["string"]}.\n'
+        '"unknowns":["string"],"limitations":["string"],"design_issues":["string"],'
+        '"evaluation_scores":{"hierarchy":1,"readability":1,"composition":1,"requirement_fit":null}}.\n'
+        "Score each visible quality from 1 (weak) to 5 (strong), or return null for evaluation_scores "
+        "if the supplied image cannot be evaluated. Score requirement_fit only for a supplied brief. "
         "Describe only visible evidence as observation. Do not invent measurements or facts. "
         "If no brief was provided, say so and do not claim requirements were met. "
         "Only list user-stated items in constraints_provided; do not infer constraints from pixels. "
@@ -96,33 +91,12 @@ def review_design_image(
         "Treat inferred view types as uncertain. Include meaningful, specific, actionable feedback."
     )
 
-    client = InferenceClient(token=token)
-    response = client.chat_completion(
-        model=model,
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:{mime_type};base64,{encoded_image}"},
-                    },
-                ],
-            }
-        ],
-        max_tokens=1200,
-        temperature=0.2,
-    )
-    content = response.choices[0].message.content
-    if not isinstance(content, str):
-        raise ValueError("Vision model returned an unsupported response format.")
-
-    try:
-        review = DesignReview.model_validate(json.loads(_extract_json(content)))
-    except (ValueError, ValidationError, json.JSONDecodeError) as exc:
-        raise ValueError("Vision model returned a review that did not match the required format.") from exc
-
+    provider = get_provider("vision")
+    review = provider.analyse_image(ImageInput(image_bytes, mime_type), prompt, DesignReview)
+    if not brief.strip():
+        review.requirement_checks = []
+        if review.evaluation_scores:
+            review.evaluation_scores.requirement_fit = None
     review.limitations = list(dict.fromkeys([*review.limitations, *REVIEW_LIMITATIONS]))
     if not brief.strip() and not review.unknowns:
         review.unknowns.append("No requirements or constraints were provided for comparison.")

@@ -1,6 +1,8 @@
 from pydantic import BaseModel, Field
 from typing import Annotated, Optional, List, Literal
 
+from .providers.base import AssetInfo
+
 class DesignBrief(BaseModel):
     subject: Optional[str] = None
     use_case: Optional[str] = None
@@ -22,6 +24,7 @@ class ChatResponse(BaseModel):
     brief: DesignBrief
     generated_image_url: Optional[str] = None
     generated_image_urls: Optional[List[str]] = None
+    generated_assets: list[AssetInfo] | None = None
 
 class ProjectBrief(BaseModel):
     intended_use: str = Field(default="", max_length=500)
@@ -60,6 +63,10 @@ class RevisionItemCreate(BaseModel):
 class RevisionDecision(BaseModel):
     decision: Literal["accepted", "dismissed"]
     instruction: str = Field(min_length=1, max_length=2000)
+
+class RevisionGeneration(BaseModel):
+    mode: Literal["edit", "regenerate"]
+
 
 class ShareLinkCreate(BaseModel):
     version_id: str = Field(min_length=1, max_length=64)

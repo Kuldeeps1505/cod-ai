@@ -4,24 +4,48 @@ import logging
 import os
 import uuid
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Dict, Literal
 
 from fastapi import APIRouter, HTTPException, Query, UploadFile, File, Form, Header
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.routing import APIRoute
 from PIL import Image, UnidentifiedImageError
 from .schemas import (
     ChatRequest, ChatResponse, DesignBrief, PlatformPackRequest,
     TextOverlayRequest, CampaignRequest, RemoveBgRequest,
     RefinementRequest, ABTestRequest, TrendGenRequest, ProjectCreate, ProjectUpdate,
-    ReviewerFeedbackCreate, RevisionDecision, ShareLinkCreate,
+    ReviewerFeedbackCreate, RevisionDecision, RevisionGeneration, ShareLinkCreate,
 )
 from .brief_parser import parse_brief
 from .clarifier import get_next_question
 from .prompt_enricher import enrich_prompt
 from .design_review import review_design_image
+from .flux_client import OUTPUT_DIR
+from .providers.base import ImageInput, ProviderError
+from .providers.factory import SOURCES, load_settings
 from . import project_store
 
-router = APIRouter()
+class ProviderRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def provider_errors(request):
+            try:
+                return await handle(request)
+            except ProviderError as exc:
+                headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
+                return JSONResponse(
+                    status_code=exc.status,
+                    content={"detail": str(exc), "code": exc.code},
+                    headers=headers,
+                )
+
+        return provider_errors
+
+
+router = APIRouter(route_class=ProviderRoute)
 logger = logging.getLogger(__name__)
 
 MAX_DESIGN_UPLOAD_BYTES = 10 * 1024 * 1024
@@ -32,9 +56,20 @@ DESIGN_IMAGE_FORMATS = {
     "WEBP": ("image/webp", ".webp"),
 }
 
-# In-memory store for MVP session state
-# Structure: { session_id: {"brief": DesignBrief, "questions_asked": int} }
+# Chat sessions are local to the FastAPI process.
 sessions: Dict[str, dict] = {}
+
+
+@router.get("/providers/status")
+def provider_status():
+    settings = load_settings()
+    return {
+        "demo_mode": settings.demo,
+        "providers": settings.routes,
+        "image_source": SOURCES[settings.routes["image"]],
+        "reference_editing": settings.supports_editing,
+        "max_batch_rows": settings.max_batch_rows,
+    }
 
 
 @router.post("/projects")
@@ -144,7 +179,8 @@ async def review_project_version(
     image_path, mime_type = asset
     with open(image_path, "rb") as design_file:
         image_bytes = design_file.read(project_store.MAX_UPLOAD_BYTES)
-    brief_text = json.dumps(project["brief"], ensure_ascii=True)
+    brief = {key: value for key, value in project["brief"].items() if value}
+    brief_text = json.dumps(brief, ensure_ascii=False) if brief else ""
     try:
         review = await asyncio.to_thread(
             review_design_image,
@@ -153,6 +189,8 @@ async def review_project_version(
             project["category"],
             brief_text,
         )
+    except ProviderError:
+        raise
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
@@ -210,6 +248,7 @@ async def read_shared_review(share_token: str):
         "version_number": shared["version_number"],
         "label": shared["label"],
         "review": shared["review"],
+        "generation": shared["generation"],
     }
 
 
@@ -283,6 +322,71 @@ async def decide_revision_item(
     return item
 
 
+@router.post("/projects/{project_id}/versions/{version_id}/regenerate", status_code=201)
+def generate_project_revision(
+    project_id: str,
+    version_id: str,
+    request: RevisionGeneration,
+    project_token: str = Header(..., alias="X-Project-Token"),
+):
+    from .flux_client import edit_asset, generate_asset
+
+    project = project_store.get_project(project_id, project_token)
+    original = project_store.get_version_asset(project_id, version_id, project_token)
+    if project is None or original is None:
+        raise HTTPException(status_code=404, detail="Design version not found.")
+    revisions = project_store.list_revision_items(project_id, project_token)
+    if revisions is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    approved = [
+        item["final_instruction"] for item in reversed(revisions)
+        if item["decision"] == "accepted" and item["version_id"] == version_id and item["final_instruction"].strip()
+    ]
+    if not approved:
+        raise HTTPException(status_code=422, detail="Accept at least one revision instruction for this version.")
+    if sum(len(instruction) for instruction in approved) > 12_000:
+        raise HTTPException(status_code=422, detail="Accepted revision instructions must total 12,000 characters or fewer.")
+
+    changes = "\n".join(f"- {instruction}" for instruction in approved)
+    prompt = (
+        f"Design project: {project['title']} ({project['category']}).\n"
+        f"Project brief and existing constraints: {json.dumps(project['brief'], ensure_ascii=False)}\n"
+        f"Apply the following owner-approved revisions:\n{changes}"
+    )
+    if request.mode == "edit":
+        prompt += "\nEdit the supplied reference and preserve elements outside the approved changes as closely as possible."
+    else:
+        prompt = f"Create a new design from the brief and approved revisions.\n{prompt}"
+
+    storage = Path(project_store.upload_directory())
+    with TemporaryDirectory(prefix=".revision-", dir=storage) as workdir:
+        try:
+            if request.mode == "edit":
+                path, mime_type = original
+                with open(path, "rb") as reference:
+                    data = reference.read(project_store.MAX_UPLOAD_BYTES + 1)
+                project_store.validate_image(data)
+                result = edit_asset(ImageInput(data, mime_type), prompt, output_dir=Path(workdir))
+            else:
+                result = generate_asset(prompt, output_dir=Path(workdir))
+
+            with result.path.open("rb") as generated:
+                image = generated.read(project_store.MAX_UPLOAD_BYTES + 1)
+            version = project_store.add_version(
+                project_id, project_token, image, result.path.name,
+                "Reference image edit" if request.mode == "edit" else "Regenerated design",
+                changes, source_version_id=version_id, generation=result.info.as_dict(),
+            )
+        except (ValueError, OverflowError):
+            raise ProviderError("invalid_image", "Project images must be valid PNG, JPEG or WebP files up to 10 MB.") from None
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="The reference image is no longer available.") from None
+
+    if version is None:
+        raise HTTPException(status_code=404, detail="Design version not found.")
+    return version
+
+
 @router.post("/design/review")
 async def review_uploaded_design(
     file: UploadFile = File(...),
@@ -327,6 +431,9 @@ async def review_uploaded_design(
             category,
             brief,
         )
+    except ProviderError:
+        Path(upload_path).unlink(missing_ok=True)
+        raise
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
@@ -341,64 +448,60 @@ async def review_uploaded_design(
 
 @router.post("/chat", response_model=ChatResponse)
 async def chat_endpoint(request: ChatRequest):
-    session_id = request.session_id
-    user_msg = request.message
-    
-    if session_id not in sessions:
-        sessions[session_id] = {
-            "brief": DesignBrief(),
-            "questions_asked": 0
-        }
-        
-    session = sessions[session_id]
-    current_brief = session["brief"]
-    
-    # 1. Parse the user message to update the brief
-    updated_brief = parse_brief(user_msg, current_brief)
-    session["brief"] = updated_brief
-    
-    # 2. Check if we need to ask more questions
-    next_question = get_next_question(updated_brief)
-    
-    if next_question and session["questions_asked"] < 3:
-        session["questions_asked"] += 1
-        return ChatResponse(
-            session_id=session_id,
-            reply=next_question,
-            is_complete=False,
-            brief=updated_brief
+    from .flux_client import generate_assets_async
+
+    session = sessions.setdefault(request.session_id, {
+        "brief": DesignBrief(), "questions_asked": 0, "history": [], "lock": asyncio.Lock(),
+    })
+    async with session["lock"]:
+        updated_brief = await asyncio.to_thread(
+            parse_brief, request.message, session["brief"], session["history"],
         )
-        
-    # 3. If brief is complete or max questions asked, we are ready to generate
-    # Enrich prompt for Flux
-    flux_prompt = enrich_prompt(updated_brief)
-    
-    # Trigger image generation
-    from .flux_client import generate_image_variations_async
-    import os
-    
-    # Generate 2 variations by default to give user options without hitting rate limits too hard
-    abs_image_paths = await generate_image_variations_async(flux_prompt, count=2)
-    
-    filenames = [os.path.basename(p) for p in abs_image_paths]
-    
-    return ChatResponse(
-        session_id=session_id,
-        reply=f"Got it! I generated 2 variations based on: {flux_prompt}",
-        is_complete=True,
-        brief=updated_brief,
-        generated_image_url=filenames[0] if filenames else None,  # Keep for backwards compatibility
-        generated_image_urls=filenames
-    )
+        session["brief"] = updated_brief
+        question = get_next_question(updated_brief)
+        if question and session["questions_asked"] < 3:
+            session["questions_asked"] += 1
+            session["history"] = [
+                *session["history"], {"role": "user", "content": request.message},
+                {"role": "assistant", "content": question},
+            ][-6:]
+            return ChatResponse(session_id=request.session_id, reply=question, brief=updated_brief)
+
+        prompt = enrich_prompt(updated_brief)
+        assets = await generate_assets_async(
+            [f"{prompt} (Variation {i})" for i in range(2)], aspect_ratio=updated_brief.aspect_ratio,
+        )
+        filenames = [asset.path.name for asset in assets]
+        source = assets[0].info.source
+        if source == "generated":
+            reply = f"I generated {len(assets)} variations based on: {prompt}"
+        elif source == "prerecorded":
+            reply = f"Showing {len(assets)} prerecorded designs from the classroom library."
+        else:
+            reply = f"Showing {len(assets)} mock image fixtures."
+        session["history"] = [*session["history"], {"role": "user", "content": request.message}][-6:]
+        return ChatResponse(
+            session_id=request.session_id, reply=reply, is_complete=True, brief=updated_brief,
+            generated_image_url=filenames[0], generated_image_urls=filenames,
+            generated_assets=[asset.info for asset in assets],
+        )
+
+
+def _studio_image_path(name: str) -> str:
+    try:
+        path = (OUTPUT_DIR / name).resolve()
+        if path.is_relative_to(OUTPUT_DIR.resolve()) and path.is_file():
+            return str(path)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    raise HTTPException(status_code=404, detail="Source image not found in studio outputs.")
+
 
 @router.post("/action/platform-pack")
 async def action_platform_pack(request: PlatformPackRequest):
+    abs_path = _studio_image_path(request.image_path)
     try:
         from .image_tools import create_platform_pack
-        import os
-        
-        output_dir = os.path.join(os.path.dirname(__file__), "..", "outputs")
-        abs_path = os.path.join(output_dir, request.image_path)
         
         paths, zip_path = create_platform_pack(abs_path, request.presets)
         urls = [os.path.basename(p) for p in paths]
@@ -409,12 +512,9 @@ async def action_platform_pack(request: PlatformPackRequest):
 
 @router.post("/action/text-overlay")
 async def action_text_overlay(request: TextOverlayRequest):
+    abs_path = _studio_image_path(request.image_path)
     try:
         from .image_tools import add_text_overlay
-        import os
-        
-        output_dir = os.path.join(os.path.dirname(__file__), "..", "outputs")
-        abs_path = os.path.join(output_dir, request.image_path)
         
         new_path = add_text_overlay(
             abs_path,
@@ -433,12 +533,9 @@ async def action_text_overlay(request: TextOverlayRequest):
 
 @router.post("/action/remove-bg")
 async def action_remove_bg(request: RemoveBgRequest):
+    abs_path = _studio_image_path(request.image_path)
     try:
         from .image_tools import remove_image_background
-        import os
-        
-        output_dir = os.path.join(os.path.dirname(__file__), "..", "outputs")
-        abs_path = os.path.join(output_dir, request.image_path)
         
         new_path = remove_image_background(abs_path)
         return {"success": True, "new_image_path": os.path.basename(new_path)}
@@ -475,17 +572,11 @@ async def drive_oauth_callback(code: str = Query(...)):
 @router.post("/action/drive-upload")
 async def action_drive_upload(payload: dict):
     """Upload a local image (by filename) to the user's Google Drive."""
-    import os
-    image_path = payload.get("image_path", "")
-    if not image_path:
+    image_path = payload.get("image_path")
+    if not isinstance(image_path, str) or not image_path:
         raise HTTPException(status_code=422, detail="image_path is required.")
-    
-    output_dir = os.path.join(os.path.dirname(__file__), "..", "outputs")
-    abs_path = os.path.join(output_dir, image_path)
-    
-    if not os.path.exists(abs_path):
-        raise HTTPException(status_code=404, detail="File not found in outputs directory.")
-    
+    abs_path = _studio_image_path(image_path)
+
     try:
         from .drive_service import upload_to_google_drive
         result = upload_to_google_drive(abs_path)
@@ -508,12 +599,9 @@ async def action_campaign_pipeline(request: CampaignRequest):
     import uuid
     from .image_tools import create_platform_pack, add_text_overlay, PLATFORM_PRESETS
     
-    output_dir = os.path.join(os.path.dirname(__file__), "..", "outputs")
-    abs_path = os.path.join(output_dir, request.image_path)
-    
-    if not os.path.exists(abs_path):
-        raise HTTPException(status_code=404, detail="Source image not found.")
-        
+    output_dir = OUTPUT_DIR
+    abs_path = _studio_image_path(request.image_path)
+
     session_id = uuid.uuid4().hex[:8]
     campaign_dir = os.path.join(output_dir, f"campaign_{session_id}")
     os.makedirs(campaign_dir, exist_ok=True)
@@ -600,11 +688,11 @@ async def agent_refine(request: RefinementRequest):
     from .refinement_agent import run_refinement_loop
     
     iters = max(1, min(request.iterations, 4))  # cap at 4 for safety
-    result = run_refinement_loop(request.prompt, max_iterations=iters)
+    result = await asyncio.to_thread(run_refinement_loop, request.prompt, max_iterations=iters)
     
     # Return filenames instead of full paths
     iterations_out = [
-        {"round": it["round"], "prompt": it["prompt"], "image": os.path.basename(it["image_path"])}
+        {"round": it["round"], "prompt": it["prompt"], "image": os.path.basename(it["image_path"]), "asset": it["asset"]}
         for it in result["iterations"]
     ]
     
@@ -619,7 +707,7 @@ async def agent_refine(request: RefinementRequest):
 async def agent_ab_test(request: ABTestRequest):
     """
     A/B Test Agent: creates two conceptually different prompt variants
-    using the LLM and generates both concurrently with FLUX.
+    using the configured text and image providers.
     """
     import os
     from .ab_test_agent import run_ab_test
@@ -632,11 +720,13 @@ async def agent_ab_test(request: ABTestRequest):
             "concept": result["variant_a"]["concept"],
             "prompt": result["variant_a"]["prompt"],
             "image": os.path.basename(result["variant_a"]["image_path"]),
+            "asset": result["variant_a"]["asset"],
         },
         "variant_b": {
             "concept": result["variant_b"]["concept"],
             "prompt": result["variant_b"]["prompt"],
             "image": os.path.basename(result["variant_b"]["image_path"]),
+            "asset": result["variant_b"]["asset"],
         },
     }
 
@@ -644,18 +734,21 @@ async def agent_ab_test(request: ABTestRequest):
 async def agent_trend_generate(request: TrendGenRequest):
     """
     Trend-Aware Prompt: injects current trending design keywords into the
-    prompt, then calls FLUX to generate a trend-enriched image.
+    prompt, then uses the configured image provider.
     """
     import os
     from .trend_agent import inject_trends_into_prompt
-    from .flux_client import generate_image_flux
-    
-    trend_result = inject_trends_into_prompt(request.prompt)
-    image_path = generate_image_flux(trend_result["enriched_prompt"])
+    from .flux_client import generate_asset
+
+    trend_result = await asyncio.to_thread(
+        inject_trends_into_prompt, request.prompt, allow_live=not load_settings().demo,
+    )
+    asset = await asyncio.to_thread(generate_asset, trend_result["enriched_prompt"])
     
     return {
         "success": True,
-        "image": os.path.basename(image_path),
+        "image": asset.path.name,
+        "asset": asset.info.as_dict(),
         "enriched_prompt": trend_result["enriched_prompt"],
         "trends_injected": trend_result["trends_injected"],
     }
@@ -669,24 +762,26 @@ async def agent_batch(file: UploadFile = File(...)):
     import os
     from .batch_agent import run_batch_agent
     
-    if not file.filename.endswith(".csv"):
+    if not (file.filename or "").lower().endswith(".csv"):
         raise HTTPException(status_code=422, detail="Only CSV files are accepted.")
     
-    csv_content = (await file.read()).decode("utf-8")
-    output_dir = os.path.join(os.path.dirname(__file__), "..", "outputs")
-    
+    csv_bytes = await file.read(1024 * 1024 + 1)
+    if len(csv_bytes) > 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Batch CSV files must be 1 MB or smaller.")
     try:
-        result = run_batch_agent(csv_content, output_dir)
+        csv_content = csv_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=422, detail="Upload a UTF-8 CSV file.") from None
+    try:
+        result = await asyncio.to_thread(run_batch_agent, csv_content, str(OUTPUT_DIR))
         return {
             "success": True,
             "total": result["total"],
             "zip_url": result["zip_filename"],
             "results": [
-                {"subject": r["subject"], "filename": r["filename"]}
+                {"subject": r["subject"], "filename": r["filename"], "asset": r["asset"]}
                 for r in result["results"]
             ],
         }
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc

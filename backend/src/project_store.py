@@ -114,6 +114,11 @@ def _initialize(connection: _ConnectionAdapter) -> None:
             created_at TEXT NOT NULL,
             UNIQUE(project_id, version_number)
         );
+        CREATE TABLE IF NOT EXISTS version_generations (
+            version_id TEXT PRIMARY KEY REFERENCES project_versions(id) ON DELETE CASCADE,
+            source_version_id TEXT NOT NULL REFERENCES project_versions(id) ON DELETE CASCADE,
+            asset_json TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS review_links (
             id TEXT PRIMARY KEY,
             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -216,9 +221,10 @@ def get_project(project_id: str, token: str) -> dict[str, Any] | None:
             return None
         project = _project_dict(row)
         versions = connection.execute(
-            """SELECT id, version_number, label, change_notes, original_filename,
-            mime_type, size_bytes, review_json, created_at
-            FROM project_versions WHERE project_id = ? ORDER BY version_number DESC""",
+            """SELECT v.id, v.version_number, v.label, v.change_notes, v.original_filename,
+            v.mime_type, v.size_bytes, v.review_json, v.created_at, g.source_version_id, g.asset_json
+            FROM project_versions v LEFT JOIN version_generations g ON g.version_id = v.id
+            WHERE v.project_id = ? ORDER BY v.version_number DESC""",
             (project_id,),
         ).fetchall()
         feedback_rows = connection.execute(
@@ -254,6 +260,8 @@ def get_project(project_id: str, token: str) -> dict[str, Any] | None:
             "original_filename": version["original_filename"],
             "mime_type": version["mime_type"],
             "size_bytes": version["size_bytes"],
+            "source_version_id": version["source_version_id"],
+            "generation": json.loads(version["asset_json"]) if version["asset_json"] else None,
             "review": json.loads(version["review_json"]) if version["review_json"] else None,
             "feedback": feedback_by_version.get(version["id"], []),
             "active_review_link": (
@@ -338,7 +346,12 @@ def add_version(
     original_filename: str,
     label: str,
     change_notes: str,
+    *,
+    source_version_id: str | None = None,
+    generation: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    if (source_version_id is None) != (generation is None):
+        raise ValueError("Generated designs need a source version and asset metadata.")
     if get_project(project_id, token) is None:
         return None
     mime_type, extension = validate_image(image_bytes)
@@ -346,17 +359,24 @@ def add_version(
     directory.mkdir(parents=True, exist_ok=True)
     filename = f"{uuid.uuid4().hex}{extension}"
     image_path = directory / filename
-    image_path.write_bytes(image_bytes)
     version_id = uuid.uuid4().hex
     try:
+        image_path.write_bytes(image_bytes)
         with _database() as connection:
             _initialize(connection)
+            # Serialize version numbering for uploads and provider revisions.
+            connection.execute("UPDATE projects SET updated_at = updated_at WHERE id = ?", (project_id,))
             project = connection.execute(
                 "SELECT * FROM projects WHERE id = ?", (project_id,)
             ).fetchone()
             if project is None or not hmac.compare_digest(
                 project["token_hash"], hashlib.sha256(token.encode()).hexdigest()
             ):
+                image_path.unlink(missing_ok=True)
+                return None
+            if source_version_id and connection.execute(
+                "SELECT id FROM project_versions WHERE project_id = ? AND id = ?", (project_id, source_version_id)
+            ).fetchone() is None:
                 image_path.unlink(missing_ok=True)
                 return None
             version_number = connection.execute(
@@ -383,6 +403,11 @@ def add_version(
                     created_at,
                 ),
             )
+            if source_version_id:
+                connection.execute(
+                    "INSERT INTO version_generations (version_id, source_version_id, asset_json) VALUES (?, ?, ?)",
+                    (version_id, source_version_id, json.dumps(generation)),
+                )
             connection.execute(
                 "UPDATE projects SET current_version = ?, updated_at = ? WHERE id = ?",
                 (version_number, created_at, project_id),
@@ -399,6 +424,8 @@ def add_version(
         "original_filename": Path(original_filename).name[:255],
         "mime_type": mime_type,
         "size_bytes": len(image_bytes),
+        "generation": generation,
+        "source_version_id": source_version_id,
         "review": None,
         "created_at": created_at,
     }
@@ -503,9 +530,10 @@ def get_shared_review(token: str) -> dict[str, Any] | None:
         _initialize(connection)
         row = connection.execute(
             """SELECT p.title, p.category, v.id AS version_id, v.version_number,
-            v.label, v.review_json, v.filename, v.mime_type, l.id AS link_id
+            v.label, v.review_json, v.filename, v.mime_type, l.id AS link_id, g.asset_json
             FROM review_links l JOIN projects p ON p.id = l.project_id
             JOIN project_versions v ON v.id = l.version_id
+            LEFT JOIN version_generations g ON g.version_id = v.id
             WHERE l.token_hash = ? AND l.revoked_at IS NULL""",
             (token_hash,),
         ).fetchone()
@@ -521,6 +549,7 @@ def get_shared_review(token: str) -> dict[str, Any] | None:
         "version_number": row["version_number"],
         "label": row["label"],
         "review": json.loads(row["review_json"]) if row["review_json"] else None,
+        "generation": json.loads(row["asset_json"]) if row["asset_json"] else None,
         "image_path": str(asset_path),
         "mime_type": row["mime_type"],
         "link_id": row["link_id"],

@@ -7,16 +7,19 @@ Returns a ZIP bundle of all generated images named after the brief.
 Expected CSV columns (all optional except 'subject'):
   subject, use_case, style, palette, aspect_ratio, mood, text_to_include
 """
-import os
 import csv
 import uuid
 import zipfile
 import io
-from typing import List, Dict
+import re
+import shutil
+from pathlib import Path
+from typing import List
 
 from .schemas import DesignBrief
 from .prompt_enricher import enrich_prompt
-from .flux_client import generate_image_flux
+from .flux_client import generate_asset
+from .providers.factory import load_settings
 
 
 def parse_csv_to_briefs(csv_content: str) -> List[DesignBrief]:
@@ -26,10 +29,15 @@ def parse_csv_to_briefs(csv_content: str) -> List[DesignBrief]:
     """
     reader = csv.DictReader(io.StringIO(csv_content))
     briefs = []
-    
+    max_rows = load_settings().max_batch_rows
+
     for row in reader:
-        # Normalize keys to lowercase, strip whitespace from values
-        norm = {k.strip().lower(): v.strip() for k, v in row.items() if v.strip()}
+        if max_rows is not None and len(briefs) >= max_rows:
+            raise ValueError(f"Batch generation is limited to {max_rows} rows.")
+        norm = {
+            key.strip().lower(): value.strip() for key, value in row.items()
+            if key is not None and isinstance(value, str) and value.strip()
+        }
         
         brief = DesignBrief(
             subject=norm.get("subject") or norm.get("topic") or "untitled",
@@ -61,42 +69,38 @@ def run_batch_agent(csv_content: str, output_dir: str) -> dict:
     if not briefs:
         raise ValueError("No valid rows found in CSV.")
     
-    session_id = uuid.uuid4().hex[:8]
-    batch_dir = os.path.join(output_dir, f"batch_{session_id}")
-    os.makedirs(batch_dir, exist_ok=True)
-    
-    results = []
-    
-    for i, brief in enumerate(briefs):
-        subject_slug = (brief.subject or f"design_{i}").replace(" ", "_")[:30]
-        print(f"[BatchAgent] Generating {i+1}/{len(briefs)}: {brief.subject}")
-        
-        prompt = enrich_prompt(brief)
-        image_path = generate_image_flux(prompt)
-        
-        # Copy to batch dir with descriptive name
-        import shutil
-        dest_filename = f"{i+1:03d}_{subject_slug}.png"
-        dest_path = os.path.join(batch_dir, dest_filename)
-        shutil.copy(image_path, dest_path)
-        
-        results.append({
-            "subject": brief.subject,
-            "prompt": prompt,
-            "image_path": dest_path,
-            "filename": dest_filename,
-        })
-    
-    # Create ZIP of all outputs
+    session_id = uuid.uuid4().hex
+    batch_dir = Path(output_dir) / f"batch_{session_id}"
     zip_filename = f"batch_export_{session_id}.zip"
-    zip_path = os.path.join(output_dir, zip_filename)
-    
-    with zipfile.ZipFile(zip_path, "w") as zf:
-        for result in results:
-            zf.write(result["image_path"], result["filename"])
-    
+    zip_path = batch_dir.parent / zip_filename
+    results = []
+
+    try:
+        for i, brief in enumerate(briefs, 1):
+            subject_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", brief.subject or "").strip("_")[:30]
+            prompt = enrich_prompt(brief)
+            asset = generate_asset(prompt, output_dir=batch_dir, aspect_ratio=brief.aspect_ratio)
+            dest_filename = f"{i:03d}_{asset.info.source}_{subject_slug or 'design'}.png"
+            dest_path = batch_dir / dest_filename
+            asset.path.rename(dest_path)
+            results.append({
+                "subject": brief.subject,
+                "prompt": prompt,
+                "image_path": str(dest_path),
+                "filename": dest_filename,
+                "asset": asset.info.as_dict(),
+            })
+
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            for result in results:
+                archive.write(result["image_path"], result["filename"])
+    except Exception:
+        shutil.rmtree(batch_dir, ignore_errors=True)
+        zip_path.unlink(missing_ok=True)
+        raise
+
     return {
-        "zip_path": zip_path,
+        "zip_path": str(zip_path),
         "zip_filename": zip_filename,
         "total": len(results),
         "results": results,

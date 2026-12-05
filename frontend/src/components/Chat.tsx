@@ -7,6 +7,8 @@ import {
   PanelRight, Paperclip, Plus, Send, Sparkles, Upload,
 } from 'lucide-react';
 import {
+  AssetInfo,
+  assetSourceLabel,
   createReviewLink,
   createDesignProject,
   decideRevisionItem,
@@ -15,7 +17,9 @@ import {
   DesignCategory,
   DesignProject,
   DesignReview,
+  generateProjectRevision,
   getDesignProject,
+  getProviderStatus,
   getProjectVersionImage,
   ProjectAccess,
   RevisionItem,
@@ -37,6 +41,7 @@ interface Message {
   text: string;
   imageUrl?: string;
   imageUrls?: string[];
+  generatedAssets?: AssetInfo[];
   selectedImageIndex?: number;
   designReview?: DesignReview;
   designId?: string;
@@ -46,6 +51,8 @@ export default function Chat() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [providerStatus, setProviderStatus] = useState<Awaited<ReturnType<typeof getProviderStatus>> | null>(null);
+  const [revisionMode, setRevisionMode] = useState<'edit' | 'regenerate' | null>(null);
   const [sessionId] = useState(() => crypto.randomUUID());
   const [brief, setBrief] = useState<DesignBrief | null>(null);
   const [openDialog, setOpenDialog] = useState<'agents' | 'upload' | null>(null);
@@ -84,6 +91,14 @@ export default function Chat() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const designUploadInputRef = useRef<HTMLInputElement>(null);
   const currentProject = activeProject?.id === selectedProjectId ? activeProject : null;
+
+  useEffect(() => {
+    let mounted = true;
+    getProviderStatus().then((status) => {
+      if (mounted) setProviderStatus(status);
+    }).catch(() => {});
+    return () => { mounted = false; };
+  }, []);
 
   useEffect(() => {
     void Promise.resolve().then(() => {
@@ -126,7 +141,7 @@ export default function Chat() {
       setProjectStyle(project.brief.style_direction);
       setProjectAssumptions(project.brief.assumptions.join('\n'));
       setProjectUnknowns(project.brief.unknowns.join('\n'));
-      setCompareVersionId(project.versions[1]?.id || '');
+      setCompareVersionId(project.versions[0]?.source_version_id || project.versions[1]?.id || '');
     }).catch((error: unknown) => {
       if (cancelled) return;
       const message = axios.isAxiosError<{ detail?: string }>(error)
@@ -149,7 +164,8 @@ export default function Chat() {
           if (!access) throw new Error('Project access token is unavailable.');
           const blob = await getProjectVersionImage(activeProject.id, version.id, access.access_token);
           const url = URL.createObjectURL(blob);
-          createdUrls.push(url);
+          if (cancelled) URL.revokeObjectURL(url);
+          else createdUrls.push(url);
           return [version.id, url] as const;
         }));
         if (!cancelled) {
@@ -196,19 +212,20 @@ export default function Chat() {
         text: response.reply,
         imageUrl: response.generated_image_url,
         imageUrls: response.generated_image_urls,
+        generatedAssets: response.generated_assets,
         selectedImageIndex: 0,
       };
 
       setMessages((prev) => [...prev, assistantMessage]);
       setBrief(response.brief);
     } catch (error) {
-      console.error('Failed to send message:', error);
+      const detail = axios.isAxiosError<{ detail?: string }>(error) ? error.response?.data?.detail : undefined;
       setMessages((prev) => [
         ...prev,
         {
           id: crypto.randomUUID(),
           role: 'assistant',
-          text: 'Your message could not be processed. Please try again.',
+          text: typeof detail === 'string' ? detail : 'Your message could not be processed. Please try again.',
         },
       ]);
     } finally {
@@ -260,7 +277,7 @@ export default function Chat() {
           id: crypto.randomUUID(),
           role: 'assistant',
           text: review
-            ? `Uploaded and reviewed version ${version.version_number}: ${version.label}`
+            ? `Saved version ${version.version_number}: ${version.label}. ${providerStatus?.providers.vision === 'mock' ? 'Showing a mock review fixture.' : 'AI review complete.'}`
             : `Saved version ${version.version_number}: ${version.label}. AI review failed: ${reviewFailure}`,
           imageUrl,
           designReview: review,
@@ -492,6 +509,31 @@ export default function Chat() {
     .filter((item) => item.decision === 'accepted' && item.final_instruction)
     .map((item) => item.final_instruction);
 
+  const [revisionSourceId, setRevisionSourceId] = useState('');
+  const revisionSources = currentProject?.versions.filter((version) => projectRevisionItems.some(
+    (item) => item.version_id === version.id && item.decision === 'accepted' && item.final_instruction,
+  )) ?? [];
+  const revisionSource = revisionSources.find((version) => version.id === revisionSourceId) ?? revisionSources[0];
+
+  const handleGenerateRevision = async (mode: 'edit' | 'regenerate') => {
+    const access = projectAccess.find((project) => project.id === currentProject?.id);
+    if (!currentProject || !access || !revisionSource || isProjectBusy) return;
+    setRevisionMode(mode);
+    setIsProjectBusy(true);
+    setProjectError('');
+    try {
+      const version = await generateProjectRevision(currentProject.id, revisionSource.id, access.access_token, mode);
+      setActiveProject(await getDesignProject(currentProject.id, access.access_token));
+      setCompareVersionId(version.source_version_id || revisionSource.id);
+    } catch (error) {
+      const detail = axios.isAxiosError<{ detail?: string }>(error) ? error.response?.data?.detail : undefined;
+      setProjectError(typeof detail === 'string' ? detail : 'The new design version could not be saved. Check version history before retrying.');
+    } finally {
+      setRevisionMode(null);
+      setIsProjectBusy(false);
+    }
+  };
+
   const addApprovedInstructionsToNotes = () => {
     if (acceptedInstructions.length) {
       setVersionNotes((previous) => [previous.trim(), ...acceptedInstructions].filter(Boolean).join('\n'));
@@ -602,6 +644,7 @@ export default function Chat() {
           <strong>{projectsOpen ? 'Projects' : 'Design chat'}</strong>
         </div>
         <div className="topbar-actions">
+          {providerStatus?.demo_mode && <span className="text-xs font-medium text-gray-600">Classroom demo</span>}
           <button type="button" className="studio-button studio-button-secondary" aria-haspopup="dialog" onClick={openUpload}>
             <Upload size={16} aria-hidden="true" /> <span>Upload design</span>
           </button>
@@ -659,6 +702,20 @@ export default function Chat() {
                             </ul>
                           ) : <p className="mt-1 text-gray-600">No stated requirements were available to check.</p>}
                         </section>
+                        {!!msg.designReview.design_issues?.length && (
+                          <section>
+                            <h3 className="font-semibold">Design issues</h3>
+                            <ul className="mt-1 list-disc pl-5">
+                              {msg.designReview.design_issues.map((issue) => <li key={issue}>{issue}</li>)}
+                            </ul>
+                          </section>
+                        )}
+                        {msg.designReview.evaluation_scores && (
+                          <p aria-label="Evaluation scores">
+                            Hierarchy {msg.designReview.evaluation_scores.hierarchy}/5 · Readability {msg.designReview.evaluation_scores.readability}/5 · Composition {msg.designReview.evaluation_scores.composition}/5
+                            {msg.designReview.evaluation_scores.requirement_fit !== null && ` · Requirement fit ${msg.designReview.evaluation_scores.requirement_fit}/5`}
+                          </p>
+                        )}
                         <section>
                           <h3 className="font-semibold">Suggested improvements</h3>
                           <ul className="mt-1 space-y-2">
@@ -698,6 +755,11 @@ export default function Chat() {
                     {/* Render Variations if available */}
                     {msg.imageUrls && msg.imageUrls.length > 0 && (
                       <div className="mt-4 bg-gray-50 rounded-xl p-4 border border-gray-100">
+                        {msg.generatedAssets?.[msg.selectedImageIndex ?? 0] && (
+                          <p className="mb-2 text-xs text-gray-600">
+                            {assetSourceLabel(msg.generatedAssets[msg.selectedImageIndex ?? 0].source)}
+                          </p>
+                        )}
                         {msg.imageUrls.length > 1 && (
                           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
                             <p className="text-sm font-semibold text-gray-700">Select a variation:</p>
@@ -967,6 +1029,7 @@ export default function Chat() {
                               <img src={versionImageUrls[version.id]} alt={`Project version ${version.version_number}`} className="mb-2 h-32 w-full rounded object-contain bg-gray-50" />
                             )}
                             <p className="font-semibold">v{version.version_number}: {version.label}{version.version_number === currentProject.current_version ? ' · Current' : ''}</p>
+                            {version.generation && <p className="mt-1 text-xs text-gray-600">{assetSourceLabel(version.generation.source)} · {version.generation.width} × {version.generation.height}</p>}
                             {version.change_notes && <p className="mt-1 text-gray-600">{version.change_notes}</p>}
                             <p className="mt-1 text-gray-500">{new Date(version.created_at).toLocaleString()}</p>
                             <div className="mt-2 border-t border-gray-100 pt-2">
@@ -1022,6 +1085,27 @@ export default function Chat() {
                           </div>
                         </div>
                       ))}
+                      {revisionSource && providerStatus && (
+                        <div className="space-y-2">
+                          <label className="project-field">
+                            Source version for accepted changes
+                            <select value={revisionSource.id} onChange={(event) => setRevisionSourceId(event.target.value)} className="w-full rounded border border-gray-300 bg-white px-2 py-1 text-sm">
+                              {revisionSources.map((version) => <option key={version.id} value={version.id}>v{version.version_number}: {version.label}</option>)}
+                            </select>
+                          </label>
+                          {providerStatus.reference_editing && (
+                            <>
+                              <button type="button" disabled={isProjectBusy} onClick={() => void handleGenerateRevision('edit')} className="studio-button studio-button-primary">
+                                {revisionMode === 'edit' ? 'Editing…' : 'Edit reference image'}
+                              </button>
+                              <p className="text-xs text-gray-600">AI edits may change other details. Compare the result with the source version.</p>
+                            </>
+                          )}
+                          <button type="button" disabled={isProjectBusy} onClick={() => void handleGenerateRevision('regenerate')} className="studio-button studio-button-secondary">
+                            {revisionMode === 'regenerate' ? 'Generating…' : 'Generate new version from brief'}
+                          </button>
+                        </div>
+                      )}
                       {acceptedInstructions.length > 0 && (
                         <button type="button" onClick={addApprovedInstructionsToNotes} className="w-full rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white">
                           Add accepted changes to next version notes

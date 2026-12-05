@@ -22,6 +22,33 @@ export interface ChatRequest {
   message: string;
 }
 
+export interface AssetInfo {
+  provider: string;
+  source: 'generated' | 'mock' | 'prerecorded';
+  model: string | null;
+  width: number;
+  height: number;
+  original_width: number;
+  original_height: number;
+  parameters: Record<string, string>;
+}
+
+export function assetSourceLabel(source: AssetInfo['source']) {
+  return { generated: 'AI-generated', mock: 'Mock fixture', prerecorded: 'Prerecorded design' }[source];
+}
+
+interface ProviderStatus {
+  demo_mode: boolean;
+  providers: Record<'text' | 'image' | 'vision', string>;
+  image_source: AssetInfo['source'];
+  reference_editing: boolean;
+  max_batch_rows: number | null;
+}
+
+export async function getProviderStatus(): Promise<ProviderStatus> {
+  return (await api.get<ProviderStatus>('/providers/status')).data;
+}
+
 export interface ChatResponse {
   session_id: string;
   reply: string;
@@ -29,6 +56,7 @@ export interface ChatResponse {
   brief: DesignBrief;
   generated_image_url?: string;
   generated_image_urls?: string[];
+  generated_assets?: AssetInfo[];
 }
 
 export interface DesignReview {
@@ -49,6 +77,13 @@ export interface DesignReview {
   constraints_provided: string[];
   unknowns: string[];
   limitations: string[];
+  design_issues?: string[];
+  evaluation_scores?: {
+    hierarchy: number;
+    readability: number;
+    composition: number;
+    requirement_fit: number | null;
+  } | null;
 }
 
 export interface DesignReviewResponse {
@@ -76,6 +111,8 @@ export interface ProjectVersion {
   original_filename: string;
   mime_type: string;
   size_bytes: number;
+  generation?: AssetInfo | null;
+  source_version_id?: string | null;
   review: DesignReview | null;
   feedback: ReviewerFeedback[];
   active_review_link: { id: string; created_at: string } | null;
@@ -112,6 +149,7 @@ export interface SharedReview {
   version_id: string;
   version_number: number;
   label: string;
+  generation?: AssetInfo | null;
   review: DesignReview | null;
 }
 
@@ -195,6 +233,20 @@ export const uploadProjectVersion = async (
   });
   return response.data;
 };
+
+export async function generateProjectRevision(
+  projectId: string,
+  versionId: string,
+  accessToken: string,
+  mode: 'edit' | 'regenerate'
+): Promise<ProjectVersion> {
+  const response = await api.post<ProjectVersion>(
+    `/projects/${projectId}/versions/${versionId}/regenerate`,
+    { mode },
+    { headers: projectHeaders(accessToken) },
+  );
+  return response.data;
+}
 
 export const reviewProjectVersion = async (
   projectId: string,

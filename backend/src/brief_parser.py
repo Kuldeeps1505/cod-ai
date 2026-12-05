@@ -1,7 +1,7 @@
-import os
 import json
-import re
-from huggingface_hub import InferenceClient
+from pydantic import create_model
+
+from .providers.factory import get_provider
 from .schemas import DesignBrief
 from .brand_scraper import extract_urls, scrape_brand_context
 
@@ -27,6 +27,7 @@ Rules:
 - Only extract fields that are clearly stated or strongly implied. Do NOT guess.
 - If the user says "rave flyer", infer use_case="flyer", mood="energetic", style="dark/psychedelic" if mentioned.
 - If user says "LinkedIn banner", infer use_case="banner", aspect_ratio="16:9".
+- Return only changes the latest message explicitly requests or supplies. Do not overwrite existing fields based on brand context or a guess.
 - If the user is answering a follow-up question (e.g. just says "minimalist"), only update the relevant field.
 - Return valid JSON only."""
 
@@ -37,14 +38,10 @@ def parse_brief_with_llm(
     current_brief: DesignBrief,
     conversation_history: list[dict] | None = None
 ) -> DesignBrief:
-    """
-    Uses Mistral (or Qwen) via the HF Inference API to extract a structured
-    DesignBrief from natural language. Falls back to rule-based parser on failure.
-    """
-    hf_token = os.getenv("HF_TOKEN")
-    if not hf_token:
-        print("[LLM Parser] No HF_TOKEN found — falling back to rule-based parser.")
-        return _rule_based_parse(user_message, current_brief)
+    """Extract and validate the changes requested on the current turn."""
+    provider = get_provider("text")
+    if provider.name == "mock":
+        return _rule_based_parse(user_message, current_brief.model_copy())
 
     # Build a context message so the LLM knows what's already been collected
     existing = current_brief.model_dump(exclude_none=True)
@@ -54,7 +51,6 @@ def parse_brief_with_llm(
     urls = extract_urls(user_message)
     scraped_info = ""
     if urls:
-        print(f"[BrandScraper] Detected URL: {urls[0]} - scraping for context...")
         brand_data = scrape_brand_context(urls[0])
         if brand_data:
             scraped_info = (
@@ -66,74 +62,22 @@ def parse_brief_with_llm(
                 "Please use this context to infer style, palette, and subject if not explicitly requested by the user."
             )
 
-    context = f"Already collected: {json.dumps(existing)}\n\nUser said: {user_message}{scraped_info}"
+    context = f"Recent conversation (context for this turn): {json.dumps((conversation_history or [])[-6:])}\n\nAlready collected: {json.dumps(existing)}\n\nUser said: {user_message}{scraped_info}"
 
     messages = [
         {"role": "system", "content": _SYSTEM_PROMPT},
         {"role": "user",   "content": context},
     ]
 
-    try:
-        client = InferenceClient(token=hf_token)
-
-        # Qwen2.5-72B-Instruct is free on HF & very good at JSON extraction
-        response = client.chat_completion(
-            model="Qwen/Qwen2.5-72B-Instruct",
-            messages=messages,
-            max_tokens=512,
-            temperature=0.1,    # Low temp = more deterministic JSON
-        )
-
-        raw_text = response.choices[0].message.content.strip()
-        extracted = _parse_json_response(raw_text)
-
-        if extracted:
-            return _merge_into_brief(current_brief, extracted)
-        else:
-            print(f"[LLM Parser] Could not parse JSON from response: {raw_text[:200]}")
-            return _rule_based_parse(user_message, current_brief)
-
-    except Exception as e:
-        print(f"[LLM Parser] Error calling LLM: {e} — falling back to rule-based.")
-        return _rule_based_parse(user_message, current_brief)
+    extracted = provider.generate_structured_output(messages, _BriefUpdate, max_tokens=512)
+    changes = {key: value for key, value in extracted.model_dump(exclude_none=True).items() if value.strip()}
+    return DesignBrief.model_validate({**current_brief.model_dump(), **changes})
 
 
-def _parse_json_response(text: str) -> dict | None:
-    """Extract JSON from LLM output, handling markdown code blocks."""
-    # Strip markdown fences if present
-    text = re.sub(r"```(?:json)?", "", text).replace("```", "").strip()
-
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        # Try to find a JSON object inside the text as a last resort
-        match = re.search(r'\{.*\}', text, re.DOTALL)
-        if match:
-            try:
-                return json.loads(match.group())
-            except json.JSONDecodeError:
-                return None
-    return None
-
-
-def _merge_into_brief(brief: DesignBrief, extracted: dict) -> DesignBrief:
-    """
-    Merge LLM-extracted fields into the existing brief.
-    Only overwrite a field if the current value is null/empty.
-    Never downgrade a field that already has a value.
-    """
-    brief_dict = brief.model_dump()
-
-    for field, value in extracted.items():
-        if value is None or value == "":
-            continue
-        if field not in brief_dict:
-            continue
-        # Always overwrite medium (has a default), otherwise only fill empty fields
-        if brief_dict[field] is None or field == "medium":
-            brief_dict[field] = str(value)
-
-    return DesignBrief(**brief_dict)
+# A turn can leave any existing field unchanged, including the default medium.
+_BriefUpdate = create_model("BriefUpdate", **{
+    name: (str | None, None) for name in DesignBrief.model_fields
+})
 
 
 # ── Rule-based fallback (original parser kept for resilience) ───────────────
@@ -210,8 +154,8 @@ def _rule_based_parse(user_message: str, current_brief: DesignBrief) -> DesignBr
 
 # ── Public interface ────────────────────────────────────────────────────────
 
-def parse_brief(user_message: str, current_brief: DesignBrief) -> DesignBrief:
+def parse_brief(user_message: str, current_brief: DesignBrief, conversation_history: list[dict] | None = None) -> DesignBrief:
     """
-    Main entry point. Tries LLM first, falls back to rule-based.
+    Parse using the configured text provider or the rule-based mock mode.
     """
-    return parse_brief_with_llm(user_message, current_brief)
+    return parse_brief_with_llm(user_message, current_brief, conversation_history)

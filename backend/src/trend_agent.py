@@ -66,12 +66,12 @@ def fetch_google_trends_keywords() -> List[str]:
         return []
 
 
-def get_trend_keywords(n_keywords: int = 3) -> List[str]:
+def get_trend_keywords(n_keywords: int = 3, *, allow_live: bool = True) -> List[str]:
     """
     Returns n trending keywords to inject into a design prompt.
     Uses live scraping first, falls back to curated pool.
     """
-    live_keywords = fetch_google_trends_keywords()
+    live_keywords = fetch_google_trends_keywords() if allow_live else []
     
     if live_keywords:
         chosen = random.sample(live_keywords, min(n_keywords, len(live_keywords)))
@@ -88,7 +88,7 @@ def get_trend_keywords(n_keywords: int = 3) -> List[str]:
     return chosen
 
 
-def inject_trends_into_prompt(base_prompt: str) -> dict:
+def inject_trends_into_prompt(base_prompt: str, *, allow_live: bool = True) -> dict:
     """
     Takes a base FLUX prompt and enriches it with trending aesthetics.
     Returns:
@@ -97,7 +97,7 @@ def inject_trends_into_prompt(base_prompt: str) -> dict:
         "trends_injected": ["...", "...", "..."]
     }
     """
-    trends = get_trend_keywords(n_keywords=3)
+    trends = get_trend_keywords(n_keywords=3, allow_live=allow_live)
     trends_str = ", ".join(trends)
     
     enriched = f"{base_prompt}, trending aesthetics: {trends_str}, contemporary design 2025"

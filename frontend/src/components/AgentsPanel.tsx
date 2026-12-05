@@ -5,16 +5,16 @@ import {
   RefreshCw, GitCompare, TrendingUp, Upload,
   Loader2, Download, Sparkles, CheckCircle, AlertCircle
 } from 'lucide-react';
-import { runRefinementLoop, runABTest, runTrendGenerate, runBatchAgent } from '@/lib/api';
+import { AssetInfo, assetSourceLabel, runRefinementLoop, runABTest, runTrendGenerate, runBatchAgent } from '@/lib/api';
 
 const IMG = (filename: string) => `http://localhost:8000/outputs/${filename}`;
 
 type Tab = 'refine' | 'ab' | 'trend' | 'batch';
-type RefinementResult = { iterations: { round: number; prompt: string; image: string }[]; best_image: string };
-type Variant = { concept: string; prompt: string; image: string };
+type RefinementResult = { iterations: { round: number; prompt: string; image: string; asset: AssetInfo }[]; best_image: string };
+type Variant = { concept: string; prompt: string; image: string; asset: AssetInfo };
 type ComparisonResult = { variant_a: Variant; variant_b: Variant };
-type TrendResult = { image: string; enriched_prompt: string; trends_injected: string[] };
-type BatchResult = { total: number; zip_url: string; results: { subject: string; filename: string }[] };
+type TrendResult = { image: string; asset: AssetInfo; enriched_prompt: string; trends_injected: string[] };
+type BatchResult = { total: number; zip_url: string; results: { subject: string; filename: string; asset: AssetInfo }[] };
 
 function agentError(error: unknown) {
   if (axios.isAxiosError<{ detail?: string }>(error) && typeof error.response?.data?.detail === 'string') {
@@ -133,7 +133,7 @@ Generate a design, then refine the prompt between rounds. Review and download th
             {result.iterations.map(it => (
               <div key={it.round} className="rounded-xl border border-gray-100 overflow-hidden bg-white shadow-sm">
                 <div className="flex items-center gap-2 px-4 py-2 bg-gray-50 border-b border-gray-100">
-                  <span className="text-xs font-bold text-indigo-600 uppercase">Round {it.round}</span>
+                  <span className="text-xs font-bold text-indigo-600 uppercase">Round {it.round} · {assetSourceLabel(it.asset.source)}</span>
                   {it.image === result.best_image && (
                     <span className="ml-auto flex items-center gap-1 text-xs text-green-700 font-semibold bg-green-50 px-2 py-0.5 rounded-full">
                       <CheckCircle className="w-3 h-3" /> Best
@@ -212,6 +212,7 @@ Generate two interpretations of the same brief and compare the results side by s
                     {i === 0 ? 'A' : 'B'} — {v.concept}
                   </div>
                   <img src={IMG(v.image)} alt={v.concept} className="w-full h-auto" />
+                  <p className="px-3 pt-2 text-xs text-gray-600">{assetSourceLabel(v.asset.source)}</p>
                   <p className="text-xs text-gray-400 italic px-3 py-2 leading-relaxed border-t border-gray-100">
                     {v.prompt.slice(0, 100)}…
                   </p>
@@ -288,7 +289,7 @@ Add current design keywords from Google Trends to your prompt before generating 
             <p className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-1.5">Enriched Prompt</p>
             <p className="text-xs text-gray-600 italic leading-relaxed">{result.enriched_prompt}</p>
           </div>
-          <ImageCard src={IMG(result.image)} label="Trend-Boosted Output" />
+          <ImageCard src={IMG(result.image)} label={assetSourceLabel(result.asset.source)} />
           <a href={IMG(result.image)} download
             className="flex items-center justify-center gap-2 w-full py-2.5 rounded-xl bg-indigo-600 text-white font-semibold text-sm hover:bg-indigo-700 transition-colors shadow">
             <Download className="w-4 h-4" /> Download
@@ -378,7 +379,7 @@ Upload a CSV with one design brief per row. Download the generated images togeth
             <CheckCircle className="w-5 h-5 text-green-600 shrink-0" />
             <div>
               <p className="text-sm font-bold text-green-800">
-                {result.total} image{result.total !== 1 ? 's' : ''} generated!
+                {result.total} image{result.total !== 1 ? 's' : ''} ready
               </p>
               <p className="text-xs text-green-600">Your batch bundle is ready to download.</p>
             </div>
@@ -390,13 +391,13 @@ Upload a CSV with one design brief per row. Download the generated images togeth
           </a>
 
           <div className="space-y-2">
-            <p className="text-xs font-bold text-gray-500 uppercase tracking-widest">Generated</p>
+            <p className="text-xs font-bold text-gray-500 uppercase tracking-widest">Batch results</p>
             {result.results.map((r, i) => (
               <div key={i} className="flex items-center gap-3 bg-white border border-gray-100 rounded-lg px-3 py-2.5 shadow-sm">
                 <span className="text-xs font-bold text-gray-400 w-6">{i + 1}</span>
                 <div className="flex-1 min-w-0">
                   <p className="text-sm font-medium text-gray-800 truncate">{r.subject}</p>
-                  <p className="text-xs text-gray-400">{r.filename}</p>
+                  <p className="text-xs text-gray-400">{assetSourceLabel(r.asset.source)} · {r.filename}</p>
                 </div>
                 <CheckCircle className="w-4 h-4 text-green-500 shrink-0" />
               </div>

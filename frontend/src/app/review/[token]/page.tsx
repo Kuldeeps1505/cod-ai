@@ -5,6 +5,7 @@ import axios from 'axios';
 import { useParams } from 'next/navigation';
 import { CheckCircle2, ClipboardList, LoaderCircle, LockKeyhole, Sparkles } from 'lucide-react';
 import {
+  assetSourceLabel,
   getSharedReview,
   getSharedReviewImage,
   SharedReview,
@@ -136,7 +137,7 @@ export default function SharedReviewPage() {
           <>
             <header className="review-heading">
               <h1>{shared.project_title}</h1>
-              <p><span>{shared.category.replaceAll('_', ' ')}</span><span aria-hidden="true">·</span> Version {shared.version_number} · {shared.label}</p>
+              <p><span>{shared.category.replaceAll('_', ' ')}</span><span aria-hidden="true">·</span> Version {shared.version_number} · {shared.label}{shared.generation && ` · ${assetSourceLabel(shared.generation.source)}`}</p>
             </header>
             <div className="review-grid">
               <figure className="review-card review-preview">
