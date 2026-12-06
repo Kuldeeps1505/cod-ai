@@ -2,6 +2,7 @@ import os
 import sys
 from io import BytesIO
 
+import psycopg
 import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -203,6 +204,29 @@ def test_project_api_creates_updates_uploads_and_deletes(monkeypatch, tmp_path):
     deleted = client.delete(f"/api/projects/{project['id']}", headers=headers)
     assert deleted.status_code == 200
     assert client.get(f"/api/projects/{project['id']}", headers=headers).status_code == 404
+
+
+def test_project_api_returns_503_when_postgres_cannot_connect(monkeypatch):
+    monkeypatch.delenv("CODAI_PROJECT_DB", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://db.example.invalid/projects")
+
+    def connect(*args, **kwargs):
+        raise psycopg.OperationalError("failed to resolve db.example.invalid")
+
+    monkeypatch.setattr(psycopg, "connect", connect)
+    app = FastAPI()
+    app.include_router(api_routes.router, prefix="/api")
+
+    response = TestClient(app).post(
+        "/api/projects",
+        json={"title": "Logo", "category": "branding", "brief": {}},
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "The project database is unavailable.",
+        "code": "project_database_unavailable",
+    }
 
 
 def test_review_link_rate_limit(monkeypatch, tmp_path):

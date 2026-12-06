@@ -41,6 +41,12 @@ class ProviderRoute(APIRoute):
                     content={"detail": str(exc), "code": exc.code},
                     headers=headers,
                 )
+            except project_store.ProjectDatabaseUnavailable as exc:
+                logger.warning("Project database unavailable: %s", exc.__cause__ or exc)
+                return JSONResponse(
+                    status_code=503,
+                    content={"detail": "The project database is unavailable.", "code": "project_database_unavailable"},
+                )
 
         return provider_errors
 
@@ -73,7 +79,7 @@ def provider_status():
 
 
 @router.post("/projects")
-async def create_project(request: ProjectCreate):
+def create_project(request: ProjectCreate):
     if not request.title.strip():
         raise HTTPException(status_code=422, detail="Project title cannot be blank.")
     return project_store.create_project(

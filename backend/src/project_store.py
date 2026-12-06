@@ -22,6 +22,10 @@ IMAGE_FORMATS = {
 }
 
 
+class ProjectDatabaseUnavailable(RuntimeError):
+    pass
+
+
 def upload_directory() -> str:
     return os.getenv(
         "CODAI_UPLOAD_DIR",
@@ -60,20 +64,20 @@ def _connect() -> tuple[Any, bool]:
 
     database_url = os.getenv("DATABASE_URL") or os.getenv("POSTRE_SQL")
     if not database_url:
-        raise RuntimeError(
+        raise ProjectDatabaseUnavailable(
             "PostgreSQL is not configured. Set DATABASE_URL (or the legacy POSTRE_SQL variable)."
         )
     if not database_url.startswith(("postgresql://", "postgres://")):
-        raise RuntimeError("DATABASE_URL must use the PostgreSQL postgresql:// scheme.")
+        raise ProjectDatabaseUnavailable("DATABASE_URL must use the PostgreSQL postgresql:// scheme.")
 
     import psycopg
     from psycopg.rows import dict_row
 
-    return psycopg.connect(
-        database_url,
-        connect_timeout=10,
-        row_factory=dict_row,
-    ), False
+    try:
+        connection = psycopg.connect(database_url, connect_timeout=10, row_factory=dict_row)
+    except psycopg.OperationalError as exc:
+        raise ProjectDatabaseUnavailable("Could not connect to PostgreSQL.") from exc
+    return connection, False
 
 
 @contextmanager
