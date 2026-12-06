@@ -37,6 +37,15 @@ def parse_brief_with_llm(
     current_brief: DesignBrief,
     conversation_history: list[dict] | None = None
 ) -> DesignBrief:
+    brief, _ = parse_brief_with_mode(user_message, current_brief, conversation_history)
+    return brief
+
+
+def parse_brief_with_mode(
+    user_message: str,
+    current_brief: DesignBrief,
+    conversation_history: list[dict] | None = None,
+) -> tuple[DesignBrief, str]:
     """
     Uses Mistral (or Qwen) via the HF Inference API to extract a structured
     DesignBrief from natural language. Falls back to rule-based parser on failure.
@@ -44,7 +53,7 @@ def parse_brief_with_llm(
     hf_token = os.getenv("HF_TOKEN")
     if not hf_token:
         print("[LLM Parser] No HF_TOKEN found — falling back to rule-based parser.")
-        return _rule_based_parse(user_message, current_brief)
+        return _rule_based_parse(user_message, current_brief), "keyword"
 
     # Build a context message so the LLM knows what's already been collected
     existing = current_brief.model_dump(exclude_none=True)
@@ -88,14 +97,14 @@ def parse_brief_with_llm(
         extracted = _parse_json_response(raw_text)
 
         if extracted:
-            return _merge_into_brief(current_brief, extracted)
+            return _merge_into_brief(current_brief, extracted), "llm"
         else:
             print(f"[LLM Parser] Could not parse JSON from response: {raw_text[:200]}")
-            return _rule_based_parse(user_message, current_brief)
+            return _rule_based_parse(user_message, current_brief), "keyword"
 
     except Exception as e:
         print(f"[LLM Parser] Error calling LLM: {e} — falling back to rule-based.")
-        return _rule_based_parse(user_message, current_brief)
+        return _rule_based_parse(user_message, current_brief), "keyword"
 
 
 def _parse_json_response(text: str) -> dict | None:

@@ -14,6 +14,7 @@ class DesignBrief(BaseModel):
 class ChatRequest(BaseModel):
     session_id: str
     message: str
+    trial_id: Optional[str] = None
 
 class ChatResponse(BaseModel):
     session_id: str
@@ -22,6 +23,25 @@ class ChatResponse(BaseModel):
     brief: DesignBrief
     generated_image_url: Optional[str] = None
     generated_image_urls: Optional[List[str]] = None
+
+class StudyTrialStart(BaseModel):
+    participant_pseudonym: str = Field(min_length=1, max_length=80)
+    session_id: str = Field(min_length=1, max_length=80)
+    condition: Literal["A", "B"]
+    task_id: str = Field(min_length=1, max_length=120)
+    task_set: str = Field(min_length=1, max_length=20)
+    period: int = Field(ge=1)
+
+class StudyDirectPrompt(BaseModel):
+    trial_id: str = Field(min_length=1, max_length=64)
+    prompt: str = Field(min_length=1, max_length=5000)
+
+class StudyTrialAccept(BaseModel):
+    output_id: str = Field(min_length=1, max_length=64)
+
+class StudyTrialSaveVersion(BaseModel):
+    output_id: str = Field(min_length=1, max_length=64)
+    project_id: str = Field(min_length=1, max_length=64)
 
 class ProjectBrief(BaseModel):
     intended_use: str = Field(default="", max_length=500)

@@ -149,6 +149,35 @@ def _initialize(connection: _ConnectionAdapter) -> None:
             updated_at TEXT NOT NULL,
             UNIQUE(project_id, version_id, source_type, source_id)
         );
+        CREATE TABLE IF NOT EXISTS study_trials (
+            trial_id TEXT PRIMARY KEY,
+            participant_pseudonym TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            condition TEXT NOT NULL CHECK(condition IN ('A', 'B')),
+            task_id TEXT NOT NULL,
+            task_set TEXT NOT NULL,
+            period INTEGER NOT NULL,
+            t_start TEXT NOT NULL,
+            t_accept TEXT,
+            parser_mode TEXT,
+            parser_modes_json TEXT NOT NULL DEFAULT '[]',
+            prompt_text TEXT,
+            model_id TEXT,
+            provider_status TEXT,
+            mock_flag INTEGER,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            revision_count INTEGER NOT NULL DEFAULT 0,
+            review_json TEXT,
+            version_id TEXT,
+            version_output_id TEXT,
+            accepted_output_id TEXT,
+            software_commit TEXT NOT NULL,
+            generation_outputs_json TEXT NOT NULL DEFAULT '[]',
+            g_prov INTEGER NOT NULL DEFAULT 0,
+            g_real INTEGER NOT NULL DEFAULT 0,
+            g_log INTEGER NOT NULL DEFAULT 0,
+            v INTEGER NOT NULL DEFAULT 0
+        );
         CREATE INDEX IF NOT EXISTS idx_review_feedback_link_created
             ON reviewer_feedback(review_link_id, created_at);
         CREATE INDEX IF NOT EXISTS idx_review_feedback_project_version
@@ -161,6 +190,320 @@ def _initialize(connection: _ConnectionAdapter) -> None:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _study_trial_dict(row: Any) -> dict[str, Any]:
+    trial = dict(row)
+    trial["parser_modes"] = json.loads(trial.pop("parser_modes_json"))
+    trial["generation_outputs"] = json.loads(trial.pop("generation_outputs_json"))
+    trial["review_json"] = json.loads(trial["review_json"]) if trial["review_json"] else None
+    trial["provider_success"] = trial["provider_status"] == "success"
+    trial["mock_flag"] = None if trial["mock_flag"] is None else bool(trial["mock_flag"])
+    for field in ("g_prov", "g_real", "g_log", "v"):
+        trial[field] = bool(trial[field])
+    return trial
+
+
+def _refresh_study_gate(connection: _ConnectionAdapter, trial_id: str) -> None:
+    row = connection.execute(
+        "SELECT * FROM study_trials WHERE trial_id = ?", (trial_id,)
+    ).fetchone()
+    if row is None:
+        return
+
+    trial = dict(row)
+    g_prov = int(trial["provider_status"] == "success")
+    g_real = int(trial["mock_flag"] == 0)
+    parser_mode = trial["parser_mode"]
+    outputs = json.loads(trial["generation_outputs_json"])
+    accepted_output_is_logged = any(
+        output["output_id"] == trial["accepted_output_id"] for output in outputs
+    )
+    g_log = int(
+        all(
+            isinstance(trial[field], str) and bool(trial[field].strip())
+            for field in (
+                "participant_pseudonym",
+                "session_id",
+                "condition",
+                "task_id",
+                "task_set",
+                "trial_id",
+                "t_start",
+                "prompt_text",
+                "model_id",
+                "software_commit",
+            )
+        )
+        and parser_mode in {"llm", "keyword", "not_applicable"}
+        and trial["period"] > 0
+        and trial["t_accept"] is not None
+        and trial["accepted_output_id"] is not None
+        and accepted_output_is_logged
+        and trial["provider_status"] in {"success", "failure"}
+        and trial["mock_flag"] in {0, 1}
+        and trial["attempts"] > 0
+        and trial["revision_count"] >= 0
+        and trial["software_commit"] != "unknown"
+        and not trial["software_commit"].endswith("-dirty")
+        and (
+            trial["condition"] == "A"
+            or (
+                trial["review_json"] is not None
+                and trial["version_id"] is not None
+                and trial["version_output_id"] == trial["accepted_output_id"]
+            )
+        )
+    )
+    connection.execute(
+        """UPDATE study_trials SET g_prov = ?, g_real = ?, g_log = ?, v = ?
+        WHERE trial_id = ?""",
+        (g_prov, g_real, g_log, g_prov * g_real * g_log, trial_id),
+    )
+
+
+def start_study_trial(
+    participant_pseudonym: str,
+    session_id: str,
+    condition: str,
+    task_id: str,
+    task_set: str,
+    period: int,
+    commit: str,
+) -> dict[str, Any]:
+    trial_id = uuid.uuid4().hex
+    with _database() as connection:
+        _initialize(connection)
+        connection.execute(
+            """INSERT INTO study_trials
+            (trial_id, participant_pseudonym, session_id, condition, task_id,
+            task_set, period, t_start, software_commit)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                trial_id,
+                participant_pseudonym.strip(),
+                session_id.strip(),
+                condition,
+                task_id.strip(),
+                task_set.strip(),
+                period,
+                _now(),
+                commit,
+            ),
+        )
+        row = connection.execute(
+            "SELECT * FROM study_trials WHERE trial_id = ?", (trial_id,)
+        ).fetchone()
+    return _study_trial_dict(row)
+
+
+def get_study_trial(trial_id: str) -> dict[str, Any] | None:
+    with _database() as connection:
+        _initialize(connection)
+        row = connection.execute(
+            "SELECT * FROM study_trials WHERE trial_id = ?", (trial_id,)
+        ).fetchone()
+    return _study_trial_dict(row) if row is not None else None
+
+
+def get_study_trial_by_version(version_id: str) -> dict[str, Any] | None:
+    with _database() as connection:
+        _initialize(connection)
+        row = connection.execute(
+            "SELECT * FROM study_trials WHERE version_id = ?", (version_id,)
+        ).fetchone()
+    return _study_trial_dict(row) if row is not None else None
+
+
+def get_study_output(trial_id: str, output_id: str) -> dict[str, Any] | None:
+    trial = get_study_trial(trial_id)
+    if trial is None:
+        return None
+    return next(
+        (item for item in trial["generation_outputs"] if item["output_id"] == output_id),
+        None,
+    )
+
+
+def record_study_parse_mode(trial_id: str, parser_mode: str) -> bool:
+    with _database() as connection:
+        _initialize(connection)
+        row = connection.execute(
+            "SELECT parser_modes_json FROM study_trials WHERE trial_id = ?",
+            (trial_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        modes = json.loads(row["parser_modes_json"])
+        if not modes or modes[-1] != parser_mode:
+            modes.append(parser_mode)
+        effective_mode = "keyword" if "keyword" in modes else "llm"
+        connection.execute(
+            """UPDATE study_trials SET parser_mode = ?, parser_modes_json = ?
+            WHERE trial_id = ?""",
+            (effective_mode, json.dumps(modes), trial_id),
+        )
+        _refresh_study_gate(connection, trial_id)
+        return True
+
+
+def record_study_generation(
+    trial_id: str,
+    parser_mode: str,
+    prompt_text: str,
+    model_id: str,
+    outputs: list[dict[str, Any]],
+) -> bool:
+    with _database() as connection:
+        _initialize(connection)
+        row = connection.execute(
+            """SELECT parser_modes_json, generation_outputs_json, attempts
+            FROM study_trials WHERE trial_id = ?""",
+            (trial_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        modes = json.loads(row["parser_modes_json"])
+        if parser_mode != "not_applicable" and (not modes or modes[-1] != parser_mode):
+            modes.append(parser_mode)
+        effective_mode = (
+            "not_applicable"
+            if parser_mode == "not_applicable"
+            else "keyword" if "keyword" in modes else "llm"
+        )
+        previous_outputs = json.loads(row["generation_outputs_json"])
+        all_outputs = [*previous_outputs, *outputs]
+        connection.execute(
+            """UPDATE study_trials
+            SET parser_mode = ?, parser_modes_json = ?, prompt_text = ?, model_id = ?,
+                generation_outputs_json = ?, attempts = ?
+            WHERE trial_id = ?""",
+            (
+                effective_mode,
+                json.dumps(modes),
+                prompt_text,
+                model_id,
+                json.dumps(all_outputs),
+                row["attempts"] + len(outputs),
+                trial_id,
+            ),
+        )
+        _refresh_study_gate(connection, trial_id)
+        return True
+
+
+def accept_study_trial(
+    trial_id: str,
+    output_id: str,
+    version_id: str | None = None,
+) -> dict[str, Any] | None:
+    with _database() as connection:
+        _initialize(connection)
+        row = connection.execute(
+            """SELECT generation_outputs_json, t_accept, condition, review_json,
+                version_id, version_output_id
+            FROM study_trials WHERE trial_id = ?""",
+            (trial_id,),
+        ).fetchone()
+        if row is None or row["t_accept"] is not None:
+            return None
+        outputs = json.loads(row["generation_outputs_json"])
+        selected = next((item for item in outputs if item["output_id"] == output_id), None)
+        if selected is None:
+            return None
+        if row["condition"] == "B" and (
+            row["review_json"] is None
+            or row["version_id"] is None
+            or row["version_output_id"] != output_id
+        ):
+            return None
+        connection.execute(
+            """UPDATE study_trials SET t_accept = ?, provider_status = ?,
+                mock_flag = ?, accepted_output_id = ?, version_id = COALESCE(?, version_id)
+            WHERE trial_id = ?""",
+            (
+                _now(),
+                selected["provider_status"],
+                int(selected["mock_flag"]),
+                output_id,
+                version_id,
+                trial_id,
+            ),
+        )
+        _refresh_study_gate(connection, trial_id)
+        updated = connection.execute(
+            "SELECT * FROM study_trials WHERE trial_id = ?", (trial_id,)
+        ).fetchone()
+    return _study_trial_dict(updated)
+
+
+def attach_study_version(trial_id: str, version_id: str, output_id: str) -> bool:
+    with _database() as connection:
+        _initialize(connection)
+        row = connection.execute(
+            """SELECT generation_outputs_json, t_accept FROM study_trials
+            WHERE trial_id = ? AND condition = 'B'""",
+            (trial_id,),
+        ).fetchone()
+        if row is None or row["t_accept"] is not None:
+            return False
+        outputs = json.loads(row["generation_outputs_json"])
+        if not any(item["output_id"] == output_id for item in outputs):
+            return False
+        cursor = connection.execute(
+            "UPDATE study_trials SET version_id = ?, version_output_id = ? WHERE trial_id = ?",
+            (version_id, output_id, trial_id),
+        )
+        if cursor.rowcount != 1:
+            return False
+        _refresh_study_gate(connection, trial_id)
+        return True
+
+
+def save_study_review_for_version(version_id: str, review: dict[str, Any]) -> bool:
+    with _database() as connection:
+        _initialize(connection)
+        row = connection.execute(
+            "SELECT trial_id, t_accept FROM study_trials WHERE version_id = ?", (version_id,)
+        ).fetchone()
+        if row is None or row["t_accept"] is not None:
+            return False
+        connection.execute(
+            "UPDATE study_trials SET review_json = ? WHERE trial_id = ?",
+            (json.dumps(review), row["trial_id"]),
+        )
+        _refresh_study_gate(connection, row["trial_id"])
+        return True
+
+
+def update_study_revision_count(version_id: str) -> bool:
+    with _database() as connection:
+        _initialize(connection)
+        row = connection.execute(
+            "SELECT trial_id, t_accept FROM study_trials WHERE version_id = ?", (version_id,)
+        ).fetchone()
+        if row is None or row["t_accept"] is not None:
+            return False
+        count = connection.execute(
+            """SELECT COUNT(*) AS revision_count FROM revision_items
+            WHERE version_id = ? AND decision = 'accepted'""",
+            (version_id,),
+        ).fetchone()["revision_count"]
+        connection.execute(
+            "UPDATE study_trials SET revision_count = ? WHERE trial_id = ?",
+            (count, row["trial_id"]),
+        )
+        _refresh_study_gate(connection, row["trial_id"])
+        return True
+
+
+def list_study_trials() -> list[dict[str, Any]]:
+    with _database() as connection:
+        _initialize(connection)
+        rows = connection.execute(
+            "SELECT * FROM study_trials ORDER BY t_start, trial_id"
+        ).fetchall()
+    return [_study_trial_dict(row) for row in rows]
 
 
 def _one_hour_ago() -> str:

@@ -20,6 +20,7 @@ export interface DesignBrief {
 export interface ChatRequest {
   session_id: string;
   message: string;
+  trial_id?: string;
 }
 
 export interface ChatResponse {
@@ -29,6 +30,21 @@ export interface ChatResponse {
   brief: DesignBrief;
   generated_image_url?: string;
   generated_image_urls?: string[];
+  study_output_ids?: string[];
+}
+
+export interface StudyTrial {
+  trial_id: string;
+  session_id: string;
+  condition: 'A' | 'B';
+  t_start: string;
+}
+
+export interface StudyGeneration {
+  image: string;
+  study_output_id: string;
+  provider_status: 'success' | 'failure';
+  mock_flag: boolean;
 }
 
 export interface DesignReview {
@@ -288,8 +304,51 @@ export const decideRevisionItem = async (
   return response.data;
 };
 
-export const sendChatMessage = async (session_id: string, message: string): Promise<ChatResponse> => {
-  const response = await api.post<ChatResponse>('/chat', { session_id, message });
+export const sendChatMessage = async (
+  session_id: string,
+  message: string,
+  trial_id?: string
+): Promise<ChatResponse> => {
+  const response = await api.post<ChatResponse>('/chat', { session_id, message, trial_id });
+  return response.data;
+};
+
+export const startStudyTrial = async (input: {
+  participant_pseudonym: string;
+  session_id: string;
+  condition: 'A' | 'B';
+  task_id: string;
+  task_set: string;
+  period: number;
+}): Promise<StudyTrial> => {
+  const response = await api.post<StudyTrial>('/study/trials', input);
+  return response.data;
+};
+
+export const generateStudyDirectPrompt = async (
+  trial_id: string,
+  prompt: string
+): Promise<{ images: StudyGeneration[] }> => {
+  const response = await api.post<{ images: StudyGeneration[] }>('/study/direct-generate', { trial_id, prompt });
+  return response.data;
+};
+
+export const acceptStudyOutput = async (trial_id: string, output_id: string) => {
+  const response = await api.post(`/study/trials/${trial_id}/accept`, { output_id });
+  return response.data;
+};
+
+export const saveStudyTrialVersion = async (
+  trialId: string,
+  outputId: string,
+  projectId: string,
+  accessToken: string
+): Promise<ProjectVersion> => {
+  const response = await api.post<ProjectVersion>(
+    `/study/trials/${trialId}/save-version`,
+    { output_id: outputId, project_id: projectId },
+    { headers: projectHeaders(accessToken) }
+  );
   return response.data;
 };
 

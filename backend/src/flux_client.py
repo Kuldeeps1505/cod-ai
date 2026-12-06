@@ -6,54 +6,79 @@ from typing import List
 from PIL import Image
 from huggingface_hub import InferenceClient
 
-def generate_image_flux(prompt: str) -> str:
+FLUX_MODEL_ID = "black-forest-labs/FLUX.1-schnell"
+
+def generate_image_flux_with_status(prompt: str) -> dict:
     """
-    Calls the FLUX.1-schnell model using Hugging Face Inference API.
-    Saves the image locally and returns the local path.
+    Calls FLUX and reports whether the returned image came from the provider.
     """
     hf_token = os.getenv("HF_TOKEN")
     if not hf_token:
-        # Mock behavior for testing when token is missing
         print("HF_TOKEN missing. Using mock image generation.")
-        return generate_mock_image(prompt)
-        
-    client = InferenceClient(token=hf_token)
+        return {
+            "image_path": generate_mock_image(prompt),
+            "provider_status": "failure",
+            "mock_flag": True,
+        }
     
     try:
-        # Call the FLUX.1-schnell model
+        client = InferenceClient(token=hf_token)
         image = client.text_to_image(
             prompt=prompt,
-            model="black-forest-labs/FLUX.1-schnell"
+            model=FLUX_MODEL_ID
         )
-        
-        return save_image_locally(image)
-        
+        return {
+            "image_path": save_image_locally(image),
+            "provider_status": "success",
+            "mock_flag": False,
+        }
     except Exception as e:
         print(f"Error calling HF API: {e}")
-        # Fallback to mock for development resilience
-        return generate_mock_image(prompt)
+        return {
+            "image_path": generate_mock_image(prompt),
+            "provider_status": "failure",
+            "mock_flag": True,
+        }
+
+
+def generate_image_flux(prompt: str) -> str:
+    return generate_image_flux_with_status(prompt)["image_path"]
+
+
+async def _generate_prompts_with_status_async(prompts: List[str]) -> List[dict]:
+    loop = asyncio.get_event_loop()
+    tasks = [
+        loop.run_in_executor(None, generate_image_flux_with_status, item)
+        for item in prompts
+    ]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    return [
+        result
+        if isinstance(result, dict)
+        else {
+            "image_path": generate_mock_image(item),
+            "provider_status": "failure",
+            "mock_flag": True,
+        }
+        for item, result in zip(prompts, results)
+    ]
+
+
+async def generate_image_repeats_with_status_async(prompt: str, count: int = 2) -> List[dict]:
+    return await _generate_prompts_with_status_async([prompt] * count)
+
+
+async def generate_image_variations_with_status_async(prompt: str, count: int = 2) -> List[dict]:
+    prompts = [f"{prompt} (Variation {i})" for i in range(count)]
+    return await _generate_prompts_with_status_async(prompts)
+
 
 async def generate_image_variations_async(prompt: str, count: int = 2) -> List[str]:
     """
     Generates multiple variations of an image concurrently by slightly altering the prompt or seed.
     """
-    # Append invisible variations to the prompt to force the HF API cache to generate distinct images
-    prompts = [f"{prompt} (Variation {i})" for i in range(count)]
-    
-    # Run the synchronous generate_image_flux concurrently in threads
-    loop = asyncio.get_event_loop()
-    tasks = [loop.run_in_executor(None, generate_image_flux, p) for p in prompts]
-    
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-    
-    # Filter out exceptions in case one API call fails
-    valid_paths = [r for r in results if isinstance(r, str)]
-    
-    if not valid_paths:
-        # Fallback if all fail
-        return [generate_mock_image(prompt)]
-        
-    return valid_paths
+    results = await generate_image_variations_with_status_async(prompt, count)
+    return [result["image_path"] for result in results]
 
 def save_image_locally(image: Image.Image) -> str:
     """Saves PIL Image to the outputs directory and returns the path."""

@@ -22,6 +22,8 @@ import {
   reviewProjectVersion,
   revokeReviewLink,
   sendChatMessage,
+  acceptStudyOutput,
+  saveStudyTrialVersion,
   syncRevisionItems,
   updateDesignProject,
   uploadProjectVersion,
@@ -30,6 +32,8 @@ import ActionPanel from './ActionPanel';
 import AgentsPanel from './AgentsPanel';
 import StudioDialog from './StudioDialog';
 import StudioWelcome from './StudioWelcome';
+import StudyControls from './StudyControls';
+import { ActiveStudyTrial, markActiveStudyTrialAccepted, readActiveStudyTrial, studyTrialUpdatedEvent, STUDY_MODE } from '@/lib/study';
 
 interface Message {
   id: string;
@@ -38,6 +42,10 @@ interface Message {
   imageUrl?: string;
   imageUrls?: string[];
   selectedImageIndex?: number;
+  studyOutputIds?: string[];
+  studyVersionId?: string;
+  studyVersionOutputId?: string;
+  studyVersionProjectId?: string;
   designReview?: DesignReview;
   designId?: string;
 }
@@ -47,6 +55,9 @@ export default function Chat() {
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [sessionId] = useState(() => crypto.randomUUID());
+  const [studyTrial, setStudyTrial] = useState<ActiveStudyTrial | null>(null);
+  const [studyAcceptError, setStudyAcceptError] = useState('');
+  const [studyBusyMessageId, setStudyBusyMessageId] = useState('');
   const [brief, setBrief] = useState<DesignBrief | null>(null);
   const [openDialog, setOpenDialog] = useState<'agents' | 'upload' | null>(null);
   const [inspectorTab, setInspectorTab] = useState<'brief' | 'projects'>('brief');
@@ -84,6 +95,100 @@ export default function Chat() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const designUploadInputRef = useRef<HTMLInputElement>(null);
   const currentProject = activeProject?.id === selectedProjectId ? activeProject : null;
+
+  const saveAndReviewStudyOutput = async (msg: Message) => {
+    if (!STUDY_MODE || !studyTrial || studyTrial.condition !== 'B' || studyTrial.accepted) return;
+    const outputId = msg.studyOutputIds?.[msg.selectedImageIndex ?? 0];
+    if (!outputId) return;
+    const access = projectAccess.find((project) => project.id === selectedProjectId);
+    if (!currentProject || !access) {
+      setStudyAcceptError('Create or select a project before saving and reviewing this output.');
+      return;
+    }
+
+    setStudyBusyMessageId(msg.id);
+    setStudyAcceptError('');
+    try {
+      let versionId = msg.studyVersionId;
+      if (
+        !versionId ||
+        msg.studyVersionOutputId !== outputId ||
+        msg.studyVersionProjectId !== currentProject.id
+      ) {
+        const version = await saveStudyTrialVersion(
+          studyTrial.trial_id,
+          outputId,
+          currentProject.id,
+          access.access_token,
+        );
+        versionId = version.id;
+        setMessages((previous) => previous.map((item) => item.id === msg.id
+          ? {
+            ...item,
+            studyVersionId: version.id,
+            studyVersionOutputId: outputId,
+            studyVersionProjectId: currentProject.id,
+            designReview: undefined,
+          }
+          : item));
+      }
+      const review = await reviewProjectVersion(currentProject.id, versionId, access.access_token);
+      setMessages((previous) => previous.map((item) => item.id === msg.id
+        ? { ...item, designReview: review }
+        : item));
+      const refreshedProject = await getDesignProject(currentProject.id, access.access_token);
+      setActiveProject(refreshedProject);
+    } catch (error) {
+      const detail = axios.isAxiosError<{ detail?: string }>(error)
+        ? error.response?.data?.detail || error.message
+        : error instanceof Error ? error.message : 'The study output could not be saved and reviewed.';
+      setStudyAcceptError(detail);
+    } finally {
+      setStudyBusyMessageId('');
+    }
+  };
+
+  const acceptGeneratedOutput = async (msg: Message) => {
+    if (!STUDY_MODE || !studyTrial || !msg.studyOutputIds || studyTrial.accepted) return;
+    const outputId = msg.studyOutputIds[msg.selectedImageIndex ?? 0];
+    if (!outputId) return;
+    if (studyTrial.condition === 'B' && (
+      msg.studyVersionOutputId !== outputId || !msg.studyVersionId || !msg.designReview
+    )) {
+      setStudyAcceptError('Save and review the selected output before accepting it.');
+      return;
+    }
+
+    setStudyBusyMessageId(msg.id);
+    setStudyAcceptError('');
+    try {
+      await acceptStudyOutput(studyTrial.trial_id, outputId);
+      setStudyTrial(markActiveStudyTrialAccepted());
+    } catch (error) {
+      const detail = axios.isAxiosError<{ detail?: string }>(error)
+        ? error.response?.data?.detail || error.message
+        : error instanceof Error ? error.message : 'The study output could not be accepted.';
+      setStudyAcceptError(detail);
+    } finally {
+      setStudyBusyMessageId('');
+    }
+  };
+
+  useEffect(() => {
+    if (!STUDY_MODE) return;
+    const syncStudyTrial = () => {
+      try {
+        setStudyTrial(readActiveStudyTrial());
+      } catch (error) {
+        console.error('Unable to read saved study-trial context:', error);
+        setStudyTrial(null);
+        setStudyAcceptError('Saved study-trial context is invalid. Contact the study administrator before continuing.');
+      }
+    };
+    syncStudyTrial();
+    window.addEventListener(studyTrialUpdatedEvent, syncStudyTrial);
+    return () => window.removeEventListener(studyTrialUpdatedEvent, syncStudyTrial);
+  }, []);
 
   useEffect(() => {
     void Promise.resolve().then(() => {
@@ -188,7 +293,14 @@ export default function Chat() {
     setIsLoading(true);
 
     try {
-      const response = await sendChatMessage(sessionId, userMessage.text);
+      if (STUDY_MODE && (!studyTrial || studyTrial.condition !== 'B' || studyTrial.accepted)) {
+        throw new Error('Start an active Condition B trial before using design chat.');
+      }
+      const response = await sendChatMessage(
+        STUDY_MODE && studyTrial?.condition === 'B' ? studyTrial.session_id : sessionId,
+        userMessage.text,
+        STUDY_MODE && studyTrial?.condition === 'B' ? studyTrial.trial_id : undefined,
+      );
 
       const assistantMessage: Message = {
         id: crypto.randomUUID(),
@@ -196,6 +308,7 @@ export default function Chat() {
         text: response.reply,
         imageUrl: response.generated_image_url,
         imageUrls: response.generated_image_urls,
+        studyOutputIds: response.study_output_ids,
         selectedImageIndex: 0,
       };
 
@@ -242,7 +355,7 @@ export default function Chat() {
         access.access_token,
         selectedDesignFile,
         versionLabel.trim() || selectedDesignFile.name,
-        versionNotes
+        versionNotes,
       );
       const imageUrl = URL.createObjectURL(selectedDesignFile);
       let review: DesignReview | undefined;
@@ -571,9 +684,11 @@ export default function Chat() {
           >
             <FolderOpen size={18} aria-hidden="true" /> Projects
           </button>
-          <button type="button" className="nav-item" aria-haspopup="dialog" onClick={() => setOpenDialog('agents')}>
-            <Layers3 size={17} aria-hidden="true" /> Agent Studio
-          </button>
+          {!STUDY_MODE && (
+            <button type="button" className="nav-item" aria-haspopup="dialog" onClick={() => setOpenDialog('agents')}>
+              <Layers3 size={17} aria-hidden="true" /> Agent Studio
+            </button>
+          )}
         </nav>
         <section className="rail-projects" aria-label="Saved projects">
           <div className="rail-projects-heading">
@@ -602,9 +717,11 @@ export default function Chat() {
           <strong>{projectsOpen ? 'Projects' : 'Design chat'}</strong>
         </div>
         <div className="topbar-actions">
-          <button type="button" className="studio-button studio-button-secondary" aria-haspopup="dialog" onClick={openUpload}>
-            <Upload size={16} aria-hidden="true" /> <span>Upload design</span>
-          </button>
+          {!STUDY_MODE && (
+            <button type="button" className="studio-button studio-button-secondary" aria-haspopup="dialog" onClick={openUpload}>
+              <Upload size={16} aria-hidden="true" /> <span>Upload design</span>
+            </button>
+          )}
           <button
             type="button"
             className="icon-button compact-brief-button"
@@ -620,6 +737,17 @@ export default function Chat() {
       </header>
 
       <main className="studio-main" aria-label="Design chat">
+        {STUDY_MODE && (
+          <StudyControls
+            activeTrial={studyTrial}
+            onTrialStarted={(trial) => {
+              setStudyTrial(trial);
+              setMessages([]);
+              setBrief(null);
+              setStudyAcceptError('');
+            }}
+          />
+        )}
         <div className="studio-canvas">
           {messages.length === 0 ? <StudioWelcome onChoose={choosePrompt} /> : (
             <div className="conversation" role="log" aria-label="Conversation" aria-relevant="additions">
@@ -720,7 +848,14 @@ export default function Chat() {
                                     const newMessages = [...messages];
                                     const msgIndex = newMessages.findIndex(m => m.id === msg.id);
                                     if (msgIndex !== -1) {
-                                      newMessages[msgIndex].selectedImageIndex = idx;
+                                      newMessages[msgIndex] = {
+                                        ...newMessages[msgIndex],
+                                        selectedImageIndex: idx,
+                                        studyVersionId: undefined,
+                                        studyVersionOutputId: undefined,
+                                        studyVersionProjectId: undefined,
+                                        designReview: undefined,
+                                      };
                                       setMessages(newMessages);
                                     }
                                   }}
@@ -746,7 +881,43 @@ export default function Chat() {
                             className="w-full h-auto"
                           />
                           <div className="p-4 border-t border-gray-100">
-                            <ActionPanel key={msg.selectedImageIndex} imagePath={msg.imageUrls[msg.selectedImageIndex || 0].split(/[\\/]/).pop() || ""} />
+                            {STUDY_MODE ? (
+                              <div className="p-3">
+                                {studyTrial?.condition === 'B' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void saveAndReviewStudyOutput(msg)}
+                                    disabled={studyBusyMessageId === msg.id || studyTrial.accepted}
+                                    className="mr-2 rounded bg-indigo-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
+                                  >
+                                    {studyBusyMessageId === msg.id
+                                      ? 'Saving and reviewing…'
+                                      : msg.designReview && msg.studyVersionOutputId === msg.studyOutputIds?.[msg.selectedImageIndex ?? 0]
+                                        ? 'Review again'
+                                        : 'Save and review selected output'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void acceptGeneratedOutput(msg)}
+                                  disabled={
+                                    !msg.studyOutputIds ||
+                                    studyBusyMessageId === msg.id ||
+                                    studyTrial?.accepted ||
+                                    (studyTrial?.condition === 'B' && (
+                                      !msg.designReview ||
+                                      msg.studyVersionOutputId !== msg.studyOutputIds[msg.selectedImageIndex ?? 0]
+                                    ))
+                                  }
+                                  className="rounded bg-green-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
+                                >
+                                  {studyTrial?.accepted ? 'Output accepted' : 'Accept this output'}
+                                </button>
+                                {studyAcceptError && <p role="alert" className="mt-2 text-sm text-red-700">{studyAcceptError}</p>}
+                              </div>
+                            ) : (
+                              <ActionPanel key={msg.selectedImageIndex} imagePath={msg.imageUrls[msg.selectedImageIndex || 0].split(/[\\/]/).pop() || ""} />
+                            )}
                           </div>
                         </div>
                       </div>
@@ -760,7 +931,7 @@ export default function Chat() {
                           alt="Generated design"
                           className="w-full max-w-md h-auto rounded-lg shadow-sm mb-4"
                         />
-                        <ActionPanel imagePath={msg.imageUrl.split(/[\\/]/).pop() || msg.imageUrl} />
+                        {!STUDY_MODE && <ActionPanel imagePath={msg.imageUrl.split(/[\\/]/).pop() || msg.imageUrl} />}
                       </div>
                     )}
                   </article>
@@ -790,14 +961,16 @@ export default function Chat() {
                   void handleSend();
                 }
               }}
-              placeholder="Describe the design you have in mind…"
+              placeholder={STUDY_MODE && studyTrial?.condition === 'A' ? 'Condition A uses the direct-prompt study panel above.' : 'Describe the design you have in mind…'}
               rows={2}
-              disabled={isLoading}
+              disabled={isLoading || (STUDY_MODE && (studyTrial?.condition !== 'B' || studyTrial.accepted))}
             />
             <div className="composer-toolbar">
-              <button type="button" className="icon-button attach-button" aria-label="Attach a design for review" title="Attach a design for review" aria-haspopup="dialog" onClick={openUpload}>
-                <Paperclip size={19} aria-hidden="true" />
-              </button>
+              {!STUDY_MODE && (
+                <button type="button" className="icon-button attach-button" aria-label="Attach a design for review" title="Attach a design for review" aria-haspopup="dialog" onClick={openUpload}>
+                  <Paperclip size={19} aria-hidden="true" />
+                </button>
+              )}
               <button type="submit" className="studio-button studio-button-primary" disabled={isLoading || !input.trim()}>
                 Send <Send size={16} aria-hidden="true" />
               </button>
@@ -957,7 +1130,9 @@ export default function Chat() {
                     <section className="project-detail space-y-3">
                       <div className="project-section-heading">
                         <h2>Version history</h2>
-                        <button type="button" className="studio-button studio-button-secondary" onClick={openUpload}><Upload size={15} aria-hidden="true" /> Upload version</button>
+                        {!STUDY_MODE && (
+                          <button type="button" className="studio-button studio-button-secondary" onClick={openUpload}><Upload size={15} aria-hidden="true" /> Upload version</button>
+                        )}
                       </div>
                       {currentProject.versions.length === 0 && <p className="text-sm text-gray-500">Upload a design to create the first version.</p>}
                       <div className="version-grid">
@@ -969,7 +1144,8 @@ export default function Chat() {
                             <p className="font-semibold">v{version.version_number}: {version.label}{version.version_number === currentProject.current_version ? ' · Current' : ''}</p>
                             {version.change_notes && <p className="mt-1 text-gray-600">{version.change_notes}</p>}
                             <p className="mt-1 text-gray-500">{new Date(version.created_at).toLocaleString()}</p>
-                            <div className="mt-2 border-t border-gray-100 pt-2">
+                            {!STUDY_MODE && (
+                              <div className="mt-2 border-t border-gray-100 pt-2">
                               {version.active_review_link ? (
                                 <div className="space-y-1">
                                   <p className="font-medium text-green-700">Private review link active</p>
@@ -983,8 +1159,9 @@ export default function Chat() {
                                 </button>
                               )}
                               {reviewLinkUrls[version.id] && <p className="mt-1 break-all text-xs text-gray-600">{reviewLinkUrls[version.id]}</p>}
-                            </div>
-                            {version.feedback.length > 0 && (
+                              </div>
+                            )}
+                            {!STUDY_MODE && version.feedback.length > 0 && (
                               <div className="mt-2 border-t border-gray-100 pt-2">
                                 <p className="font-semibold">Reviewer feedback ({version.feedback.length})</p>
                                 {version.feedback.map((feedback) => (
@@ -1062,12 +1239,12 @@ export default function Chat() {
         </div>
       </div>
 
-      {openDialog === 'agents' && (
+      {!STUDY_MODE && openDialog === 'agents' && (
         <StudioDialog title="Agent Studio" description="Refine designs, compare ideas, and generate in batches." icon={<Layers3 size={22} aria-hidden="true" />} onClose={() => setOpenDialog(null)}>
           <AgentsPanel />
         </StudioDialog>
       )}
-      {openDialog === 'upload' && (
+      {!STUDY_MODE && openDialog === 'upload' && (
         <StudioDialog title="Upload design" description="Save a version to your project and request AI feedback." icon={<Upload size={21} aria-hidden="true" />} onClose={() => setOpenDialog(null)}>
           {currentProject ? (
             <form onSubmit={handleReviewUpload} className="upload-form">
